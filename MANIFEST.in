@@ -1,0 +1,5 @@
+include LICENSE
+include THIRD_PARTY_NOTICES.md
+include CITATION.cff
+recursive-include deeptutor_web *
+recursive-include deeptutor_web/.next *

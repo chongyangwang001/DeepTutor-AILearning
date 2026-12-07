@@ -1,7 +1,8 @@
 'use client'
 import { useEffect, useState } from 'react'
 import { useRouter } from 'next/navigation'
-import { Building2, LogIn, LogOut, RefreshCw, WalletCards } from 'lucide-react'
+import { Building2, LogIn, LogOut, Plus, RefreshCw, WalletCards } from 'lucide-react'
+import CampusOnboardingModal from '@/features/commercial/CampusOnboardingModal'
 import {
   campusToken,
   organizationClient,
@@ -84,6 +85,8 @@ export default function OrganizationPage() {
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const [editing, setEditing] = useState<Row>()
+  const [creatingCampus, setCreatingCampus] = useState(false)
+  const [adminCampus, setAdminCampus] = useState<{ id: string; name: string }>()
   useEffect(() => {
     setLogged(Boolean(organizationToken.get()))
   }, [])
@@ -172,19 +175,24 @@ export default function OrganizationPage() {
         <section className={cn(surface, 'mt-6 overflow-hidden')}>
           <div className="flex flex-wrap items-end justify-between gap-3 border-b border-[var(--border)] p-5">
             <div>
-              <h2 className="text-lg font-semibold">校区额度管理</h2>
+              <h2 className="text-lg font-semibold">校区管理</h2>
               <p className="mt-1 text-sm text-[var(--muted-foreground)]">
-                为每个校区分配点数、设备数和余额预警线。
+                创建校区和管理员，为每个校区分配点数、设备数和余额预警线。
               </p>
             </div>
-            <Badge tone="info">机构余额统一管理</Badge>
+            <div className="flex flex-wrap items-center gap-3">
+              <Badge tone="info">机构余额统一管理</Badge>
+              <Button onClick={() => setCreatingCampus(true)} disabled={!data || org.status !== 'active'}>
+                <Plus size={16} />新增校区
+              </Button>
+            </div>
           </div>
           {camps.length ? (
             <div className="overflow-auto">
               <table className="w-full min-w-[900px] text-left text-sm">
                 <thead className="bg-[var(--muted)]/60 text-xs text-[var(--muted-foreground)]">
                   <tr>
-                    {['校区', '状态', '点数额度', '设备额度', '已绑定设备', '操作'].map(x => (
+                    {['校区', '状态', '管理员', '点数额度', '设备额度', '已绑定设备', '操作'].map(x => (
                       <th key={x} className="px-5 py-3 font-medium">
                         {x}
                       </th>
@@ -204,6 +212,11 @@ export default function OrganizationPage() {
                         </Badge>
                       </td>
                       <td className="px-5 py-4">
+                        <Badge tone={row.has_admin ? 'success' : 'warning'}>
+                          {row.has_admin ? '已设置' : '待创建'}
+                        </Badge>
+                      </td>
+                      <td className="px-5 py-4">
                         {Number(row.allocated_points || 0).toLocaleString()} 点
                       </td>
                       <td className="px-5 py-4">
@@ -214,7 +227,12 @@ export default function OrganizationPage() {
                         <Button
                           variant="secondary"
                           className="mr-2 h-8 px-3 text-xs"
+                          disabled={row.status !== 'active'}
                           onClick={async () => {
+                            if (!row.has_admin) {
+                              setAdminCampus({ id: String(row.id), name: String(row.name) })
+                              return
+                            }
                             try {
                               const result = await organizationEnterCampus(String(row.id))
                               campusToken.set(result.token)
@@ -224,7 +242,7 @@ export default function OrganizationPage() {
                             }
                           }}
                         >
-                          进入校区
+                          {row.has_admin ? '进入校区' : '创建管理员'}
                         </Button>
                         <Button
                           variant="secondary"
@@ -241,7 +259,7 @@ export default function OrganizationPage() {
             </div>
           ) : (
             <div className="p-8 text-center text-sm text-[var(--muted-foreground)]">
-              平台还没有为机构创建校区。
+              <p>还没有校区，先新增校区并设置管理员，再进入校区创建员工和学生账号。</p>
             </div>
           )}
         </section>
@@ -288,6 +306,17 @@ export default function OrganizationPage() {
           </div>
         </section>
       </div>
+      {(creatingCampus || adminCampus) && (
+        <CampusOnboardingModal
+          campus={adminCampus}
+          close={() => { setCreatingCampus(false); setAdminCampus(undefined) }}
+          done={async () => {
+            setCreatingCampus(false)
+            setAdminCampus(undefined)
+            await load()
+          }}
+        />
+      )}
       {editing && (
         <AllocationModal
           row={editing}

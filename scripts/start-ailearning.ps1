@@ -13,8 +13,23 @@ New-Item -ItemType Directory -Force $LogDir | Out-Null
 Write-Host "[1/4] Check Python environment..." -ForegroundColor Cyan
 if (!(Test-Path "$Root\.venv\Scripts\python.exe")) { python -m venv "$Root\.venv" }
 $Python = "$Root\.venv\Scripts\python.exe"
-& $Python -c "from importlib.metadata import version; version('ailearning'); import uvicorn, fastapi, httpx, bcrypt, jose" 2>$null
-if ($LASTEXITCODE -ne 0) { & $Python -m pip install -e . --quiet --disable-pip-version-check }
+# A missing package is expected on first launch. Catch it inside Python:
+# PowerShell 5.1 can turn redirected native stderr into a terminating error
+# under ErrorActionPreference=Stop before LASTEXITCODE is checked.
+& $Python -c @'
+import sys
+try:
+    from importlib.metadata import version
+    version('ailearning')
+    import uvicorn, fastapi, httpx, bcrypt, jose
+except Exception:
+    sys.exit(1)
+'@
+if ($LASTEXITCODE -ne 0) {
+    Write-Host 'Installing backend dependencies; the first run may take several minutes...' -ForegroundColor Cyan
+    & $Python -m pip install -e . --disable-pip-version-check
+    if ($LASTEXITCODE -ne 0) { throw 'Backend dependency installation failed. Check the pip output above and retry.' }
+}
 
 Write-Host "[2/4] Check frontend dependencies..." -ForegroundColor Cyan
 if (!(Test-Path "$Root\web\node_modules")) { Push-Location "$Root\web"; npm ci; Pop-Location }

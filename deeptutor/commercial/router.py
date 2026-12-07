@@ -20,6 +20,7 @@ from deeptutor.services.auth import TokenPayload, authenticate_stored_user, crea
 
 from .db import get_commercial_db, new_id, utcnow
 from .learning import drop_orphan_draft_points, extract_document_outline, extract_document_text, process_material
+from .organization_campuses import build_organization_campus_router
 
 
 # asyncio only keeps weak references to tasks. Hold a strong reference until
@@ -2090,18 +2091,24 @@ def require_organization(session: dict[str, Any] = Depends(require_client)) -> d
     return session
 
 
+router.include_router(build_organization_campus_router(require_organization))
+
+
 @router.get("/organization/dashboard")
 def organization_dashboard(session: dict[str, Any] = Depends(require_organization)):
     oid = session["organization_id"]
     org = db.one("SELECT o.*,w.balance,w.frozen FROM organizations o JOIN wallets w ON w.organization_id=o.id WHERE o.id=?", (oid,))
     if not org: raise HTTPException(404, "机构不存在")
     campuses = db.query("""SELECT c.id,c.code,c.name,c.status,c.device_limit,
+        EXISTS(SELECT 1 FROM staff_accounts s WHERE s.campus_id=c.id AND s.role='campus_admin' AND s.status='active') has_admin,
         (SELECT COUNT(*) FROM devices d WHERE d.campus_id=c.id AND d.status='active') device_used,
         COALESCE(a.allocated_points,0) allocated_points,COALESCE(a.allocated_devices,0) allocated_devices,
         COALESCE(a.warning_points,0) warning_points
         FROM campuses c LEFT JOIN organization_campus_allocations a ON a.campus_id=c.id
         WHERE c.organization_id=? ORDER BY c.created_at DESC""", (oid,))
     usage = db.one("SELECT COUNT(*) requests,COALESCE(SUM(actual_points),0) points FROM ai_requests WHERE organization_id=? AND status='success'", (oid,))
+    for campus in campuses:
+        campus["has_admin"] = bool(campus["has_admin"])
     return {"organization": org, "campuses": campuses, "usage": usage, "user": {"display_name": session["display_name"], "role": session["role"]}}
 
 

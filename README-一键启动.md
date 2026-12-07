@@ -7,7 +7,7 @@
 直接双击项目根目录：
 
 ```text
-启动ailearning.bat
+ailearning.bat
 ```
 
 脚本会自动安装缺少的依赖、启动前后端并打开运营后台。

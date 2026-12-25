@@ -415,7 +415,7 @@ export default function DiagnosisPage() {
             </div>
             <div className="mt-6 grid gap-3 text-left sm:grid-cols-3">
               <div className="rounded-2xl bg-[var(--muted)] p-4">
-                <p className="text-xs text-[var(--muted-foreground)]">试卷得分</p>
+                <p className="text-xs text-[var(--muted-foreground)]">{result?.uncertain_points?.length ? '参考得分（有待确认项）' : '试卷得分'}</p>
                 <p className="mt-2 text-2xl font-semibold">
                   {result?.score ?? 0}
                   <span className="ml-1 text-sm font-normal">分</span>
@@ -483,11 +483,11 @@ export default function DiagnosisPage() {
                             )}
                           >
                             {item.verdict === 'correct'
-                              ? '已掌握'
+                              ? '回答正确'
                               : item.verdict === 'uncertain'
                                 ? '需要确认'
                                 : '需要巩固'}{' '}
-                            · {item.score ?? 0} 分
+                            {item.verdict !== 'uncertain' && `· ${item.score ?? 0} 分`}
                           </span>
                         </div>
                         {item.feedback && (

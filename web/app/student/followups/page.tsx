@@ -157,8 +157,9 @@ export default function FollowupsPage() {
     setBusy(task.id)
     setNotice('')
     try {
-      await submitStudentFollowup(task.id, task.question.question_id, answer)
+      const result = await submitStudentFollowup(task.id, task.question.question_id, answer)
       await load(true)
+      if (result.verdict === 'uncertain') setNotice(result.message)
       setAnswers(previous => {
         const next = { ...previous }
         delete next[task.id]
@@ -403,7 +404,7 @@ export default function FollowupsPage() {
                         task.result?.verdict === 'correct' ? 'text-emerald-600' : 'text-amber-700'
                       )}
                     >
-                      {task.result?.score ?? 0} 分
+                      {task.result?.verdict === 'uncertain' ? '待确认' : `${task.result?.score ?? 0} 分`}
                     </span>
                   </div>
                   {task.result?.likely_reason && (

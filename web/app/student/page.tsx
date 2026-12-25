@@ -23,7 +23,7 @@ function dateText(value:unknown) { if (!value) return ""; const d = new Date(Str
 
 function activityLabel(type:string) {
   if (type === "initial_assessment") return "摸底测评";
-  if (type === "followup") return "薄弱点练习";
+  if (type === "followup" || type === "followup_assessment") return "追踪练习";
   return "学习";
 }
 
@@ -33,7 +33,12 @@ function pickNextStep(student:Student, overview:any):NextStep {
   const ready = overview?.followups?.find((f:any) => f.status === "ready");
   if (ready) return { title:`练一练：${ready.knowledge_point_name}`, detail:"系统已经为这个知识点准备好了题目。", href:"/student/followups", button:"开始练习" };
   if (overview?.followups?.some((f:any) => f.status === "pending")) return { title:"题目正在准备中", detail:"系统正在为你出题，稍等一会儿再刷新。", href:"/student/followups", button:"去看看" };
-  return { title:"今天学点新内容", detail:"薄弱点都练完了，可以提前学下一个知识点。", href:"/student/preview", button:"提前学" };
+  if (!overview?.units?.length) return { title:"学习记录暂时不可用", detail:"请刷新页面后再查看学习建议。", href:"/student/papers", button:"查看试卷" };
+  if (overview.followups?.some((f:any) => f.status === "failed")) return { title:"追踪题生成失败", detail:"请查看任务详情，联系老师安排练习。", href:"/student/followups", button:"查看任务" };
+  if (overview.units.some((u:any) => u.plan?.pending_points)) return { title:"还有知识点待确认", detail:"可以请老师核对解题过程，或重新测评。", href:"/student/papers", button:"查看试卷" };
+  if (overview.units.some((u:any) => u.plan?.focus_points?.length)) return { title:"巩固薄弱知识点", detail:"看看哪些知识点需要复习，再做一次练习。", href:"/student/knowledge", button:"查看知识地图" };
+  if (overview.units.some((u:any) => u.plan?.tested_points < u.plan?.total_points)) return { title:"今天学点新内容", detail:"可以先了解还没测过的知识点。", href:"/student/preview", button:"提前学" };
+  return { title:"回顾已学内容", detail:"查看各知识点的掌握情况。", href:"/student/knowledge", button:"查看知识地图" };
 }
 
 export default function StudentHomePage() {
@@ -67,7 +72,12 @@ export default function StudentHomePage() {
   const subjects = Array.from(new Set(units.map(unit => String(unit.subject || "综合学习"))));
   const selectedSubject = activeSubject || subjects[0] || "";
   const visibleUnits = units.filter(unit => String(unit.subject || "综合学习") === selectedSubject);
-  const subjectProgress = visibleUnits.length ? Math.round(visibleUnits.reduce((total, unit) => total + (Number(unit.progress_percent) || 0), 0) / visibleUnits.length) : 0;
+  const points = visibleUnits.flatMap(unit => unit.knowledge_points || []);
+  const tested = points.filter(point => point.attempts > 0);
+  const confirmed = tested.filter(point => !["待确认", "未测评"].includes(point.status));
+  const subjectProgress = confirmed.length
+    ? Math.round(confirmed.reduce((total, point) => total + point.mastery, 0) / confirmed.length)
+    : null;
   const subjectFocus = Array.from(new Set(visibleUnits.flatMap(unit => Array.isArray(unit.plan?.focus_points) ? unit.plan.focus_points : []))).slice(0, 4);
   const records:any[] = (overview?.records || []).slice(0, 5);
 
@@ -109,9 +119,15 @@ export default function StudentHomePage() {
         <div className="mt-4 flex gap-2 overflow-x-auto pb-1">{subjects.map(subject => <button key={subject} type="button" onClick={() => setActiveSubject(subject)} className={cn("shrink-0 rounded-xl px-4 py-2 text-sm font-medium", selectedSubject === subject ? "bg-indigo-600 text-white" : "bg-white text-slate-600 ring-1 ring-slate-200 hover:bg-slate-100")}>{subject}</button>)}</div>
         <div className="grid gap-3">
           <div className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-slate-200">
-            <div className="flex items-center justify-between gap-3"><div className="min-w-0"><span className="rounded-full bg-indigo-50 px-2.5 py-1 text-xs font-medium text-indigo-700">{selectedSubject}</span><b className="mt-2 block truncate">当前年级综合掌握情况</b><small className="mt-1 block text-slate-500">{visibleUnits.map(unit => unit.term || unit.name).join(" / ")}</small></div><span className="text-3xl font-bold text-indigo-600">{subjectProgress}<small className="text-base">%</small></span></div>
-            <div className="mt-4 h-3 overflow-hidden rounded-full bg-slate-100" role="progressbar" aria-valuenow={subjectProgress} aria-valuemin={0} aria-valuemax={100}><div className="h-full rounded-full bg-gradient-to-r from-indigo-500 to-violet-500" style={{ width:`${subjectProgress}%` }}/></div>
-            <p className="mt-3 text-sm text-slate-600">{subjectFocus.length ? <>当前重点：<b className="text-amber-600">{subjectFocus.join("、")}</b></> : subjectProgress ? "继续保持！" : "完成摸底测评后就能看到掌握情况"}</p>
+            <div className="flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <b>{selectedSubject} · 已确认知识点平均掌握度</b>
+                <p className="mt-2 text-sm text-slate-500">已测 {tested.length}/{points.length} 个知识点 · 待确认 {tested.length - confirmed.length} 个</p>
+              </div>
+              <span className="shrink-0 text-2xl font-bold text-indigo-600">{subjectProgress === null ? "暂无" : `${subjectProgress}%`}</span>
+            </div>
+            {subjectProgress !== null && <progress aria-label="平均掌握度" className="mt-4 h-3 w-full accent-indigo-600" value={subjectProgress} max={100} />}
+            {subjectFocus.length > 0 && <p className="mt-3 text-sm text-slate-600">当前重点：<b className="text-amber-600">{subjectFocus.join("、")}</b></p>}
           </div>
         </div>
       </section>}
@@ -122,7 +138,7 @@ export default function StudentHomePage() {
           {records.map(record => { const score = Number(record.score) || 0; return <div key={record.id} className="flex items-center gap-3 p-4">
             <span className={cn("grid h-10 w-10 shrink-0 place-items-center rounded-xl", score >= 60 ? "bg-emerald-100 text-emerald-700" : "bg-amber-100 text-amber-700")}><CheckCircle2 size={18}/></span>
             <div className="min-w-0 flex-1"><b className="block truncate text-sm">{record.knowledge_point_name || record.material_name || "综合学习"}</b><small className="text-slate-500">{activityLabel(record.activity_type)} · {dateText(record.created_at)}</small></div>
-            <b className={cn("text-lg", score >= 60 ? "text-emerald-600" : "text-amber-600")}>{score}分</b>
+            <b className={cn("shrink-0", record.pending ? "text-slate-600" : score >= 60 ? "text-emerald-600" : "text-amber-600")}>{record.pending ? "待确认" : `${score}%`}</b>
           </div>; })}
         </div>
       </section>}

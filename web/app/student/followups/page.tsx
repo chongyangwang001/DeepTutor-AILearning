@@ -16,6 +16,7 @@ import {
 import MarkdownRenderer from '@/components/common/MarkdownRenderer'
 import { startDailyTask, studentFollowups, submitStudentFollowup, uploadStudentFollowupAttachment, type MicroLesson } from '@/lib/commercial-api'
 import GuidedLesson from '@/features/commercial/GuidedLesson'
+import { PracticeContinuation } from '@/features/commercial/DailyPlan'
 import { cn, surface } from '@/features/commercial/components'
 
 type Question = {
@@ -41,6 +42,10 @@ type Followup = {
     kind?: string
     explanation?: string
     stem?: string
+    answer?: string
+    reference_answer?: string
+    mastery_before?: number
+    mastery_after?: number
     next_step?: string
     error?: string
     score?: number
@@ -331,7 +336,7 @@ export default function FollowupsPage() {
               </>
             )}
             <button
-              disabled={busy === task.id}
+              disabled={busy === task.id || uploading === task.id}
               onClick={() => void submit(task)}
               className="mt-6 inline-flex h-10 items-center gap-2 rounded-xl bg-[var(--primary)] px-5 text-sm text-[var(--primary-foreground)] disabled:opacity-50"
             >
@@ -398,7 +403,7 @@ export default function FollowupsPage() {
           <div className="mt-6 grid gap-5">
             {activeTasks.map(renderTask)}
           </div>
-        ) : selected && completedTasks.length ? null : (
+        ) : (selected && completedTasks.length) || notice ? null : (
           <section className={surface + ' mt-8 p-8 text-center sm:p-12'}>
             <CheckCircle2 size={42} className="mx-auto text-emerald-600" />
             <h2 className="mt-4 text-xl font-semibold">{selected ? '这项任务已更新，请返回首页查看' : '当前没有待完成的追踪题'}</h2>
@@ -436,14 +441,31 @@ export default function FollowupsPage() {
                       {task.result?.verdict === 'uncertain' ? '待确认' : `${task.result?.score ?? 0} 分`}
                     </span>
                   </div>
-                  {task.result?.micro_lesson && <div className="mt-4"><GuidedLesson id={task.id} cached={task.result.micro_lesson} completed /></div>}
-                  {task.result?.explanation && (
-                    <div className="mt-4 border-t border-[var(--border)] pt-3 text-sm leading-7">
-                      <b>题目解析</b>
-                      {task.result.stem && <MarkdownRenderer content={task.result.stem} enableMath />}
-                      <MarkdownRenderer content={task.result.explanation} enableMath />
-                    </div>
+                  {task.result?.mastery_after != null && task.result.verdict !== 'uncertain' && (
+                    <p className="mt-3 flex items-center gap-2 text-sm">
+                      本次知识点掌握度
+                      {task.result.mastery_before != null && <>{task.result.mastery_before}% <ChevronRight size={14} aria-label="变为" /></>}
+                      <strong>{task.result.mastery_after}%</strong>
+                    </p>
                   )}
+                  {(task.result?.stem || task.result?.explanation || task.result?.reference_answer) && (
+                    <details open={!!selected} className="mt-4 border-t border-[var(--border)] pt-3 text-sm leading-7">
+                      <summary className="cursor-pointer font-medium">作答与解析</summary>
+                      {task.result.stem && <MarkdownRenderer content={task.result.stem} enableMath />}
+                      <div className="my-3 grid gap-3 break-words sm:grid-cols-2">
+                        {task.result.answer != null && <div className="min-w-0 rounded-lg bg-[var(--muted)] p-3">
+                          <b>我的答案</b>
+                          <p className="whitespace-pre-wrap">{task.result.answer.trim() || '已提交手写附件'}</p>
+                        </div>}
+                        {task.result.reference_answer && <div className="min-w-0 rounded-lg bg-emerald-500/10 p-3">
+                          <b>参考答案</b>
+                          <MarkdownRenderer content={task.result.reference_answer} enableMath />
+                        </div>}
+                      </div>
+                      {task.result.explanation && <><b>题目解析</b><MarkdownRenderer content={task.result.explanation} enableMath /></>}
+                    </details>
+                  )}
+                  {task.result?.micro_lesson && <div className="mt-4"><GuidedLesson id={task.id} cached={task.result.micro_lesson} completed /></div>}
                   {task.result?.next_step && <p className="mt-3 text-sm">{task.result.next_step}</p>}
                   {task.result?.likely_reason && (
                     <p className="mt-3 rounded-lg bg-amber-500/10 p-3 text-sm leading-6">
@@ -476,6 +498,7 @@ export default function FollowupsPage() {
             </div>
           </section>
         )}
+        {selected && completedTasks.length > 0 && <PracticeContinuation key={selected} id={selected} />}
         {selected && <Link href="/student" className="mt-6 inline-flex items-center gap-2 text-sm font-medium text-[var(--primary)]">返回今日学习<ChevronRight size={16} /></Link>}
       </div>
     </main>

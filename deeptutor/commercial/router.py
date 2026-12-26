@@ -2546,6 +2546,13 @@ def student_learning_overview(session: TokenPayload = Depends(require_student_au
             'followups': followups, 'daily_plan': plan}
 
 
+@router.get('/student/daily-plan')
+def student_daily_plan(session: TokenPayload = Depends(require_student_auth)):
+    student_id = _student_learning_context(session)['student']['id']
+    with closing(db.connect()) as conn:
+        return daily_plan(conn, student_id, utcnow())
+
+
 @router.post('/student/daily-plan/{material_id}/{point_id}/start')
 async def start_daily_task(material_id: str, point_id: str, session: TokenPayload = Depends(require_student_auth)):
     student_id = _student_learning_context(session)['student']['id']
@@ -3153,6 +3160,7 @@ async def submit_student_followup(followup_id: str, body: AssessmentSubmit, sess
         result_json = {}
     result_json.update({
         'explanation': question['explanation'], 'stem': question['stem'],
+        'reference_answer': question['answer'],
         'question_id': str(question['id']), 'answer': answer.answer, 'score': score,
         'verdict': verdict, 'confidence': confidence, 'feedback': feedback,
         'likely_reason': str(grade.get('likely_reason') or grade.get('possible_reasoning') or '')[:800] if verdict != 'correct' else '',
@@ -3186,6 +3194,9 @@ async def submit_student_followup(followup_id: str, body: AssessmentSubmit, sess
                 # A pending first attempt has no confirmed baseline to blend in.
                 mastery = score if mastery_row['status'] in ('待确认', '未测评') else round((previous + score * 2) / 3)
                 status = _mastery_status(mastery)
+                result_json['mastery_after'] = mastery
+                if mastery_row['status'] not in ('待确认', '未测评'):
+                    result_json['mastery_before'] = previous
             conn.execute("""UPDATE student_knowledge_mastery SET mastery=?,attempts=attempts+1,
                 correct_attempts=correct_attempts+?,status=?,last_tested_at=?,updated_at=? WHERE id=?""",
                 (mastery, int(verdict == 'correct'), status, now, now, mastery_row['id']))

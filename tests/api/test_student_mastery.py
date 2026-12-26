@@ -68,12 +68,18 @@ async def test_daily_review_schedule_and_submission(student, monkeypatch):
         active = next(t for t in router.student_followups(student) if t['id'] == opened['id'])
         assert active['lesson'] == '加法原理'
         assert 'explanation' not in active['question']
+        assert 'reference_answer' not in active['result']
         if interval == 7:
             grader.return_value = ({'q': {'verdict': 'incorrect', 'score': 0, 'confidence': 1}}, 'test', '')
         await router.submit_student_followup(opened['id'], answers, student)
         assert plan()['tasks'][0]['status'] == 'completed'
         assert plan()['next_date'] == next_date
-        assert router.student_followups(student)[0]['result']['explanation'] == '两个一相加得到二'
+        result = next(t['result'] for t in router.student_followups(student) if t['id'] == opened['id'])
+        assert result['explanation'] == '两个一相加得到二'
+        assert result['reference_answer'] == '2'
+        assert result['mastery_before'] == 100
+        assert result['mastery_after'] == (33 if interval == 7 else 100)
+        assert router.student_daily_plan(student) == plan()
     now = '2027-01-06T01:00:00+00:00'
     assert plan()['tasks'][0]['kind'] == 'practice'
     with router.db.transaction() as conn:
@@ -131,6 +137,8 @@ async def test_unconfirmed_results_and_untested_points(student, monkeypatch, ver
     with db.transaction() as conn:
         conn.execute("""UPDATE student_knowledge_followups SET status='ready',question_ids_json='["q"]'""")
     await router.submit_student_followup(task['id'], answers, student)
+    result = router.student_followups(student)[0]['result']
+    assert 'mastery_after' not in result and 'mastery_before' not in result
     unit = router.student_learning_overview(student)['units'][0]
     assert unit['plan']['pending_points'] == 1
     assert unit['plan']['focus_points'] == []
@@ -154,6 +162,8 @@ async def test_reliable_followup_resolves_pending_without_zero_baseline(student,
         conn.execute("""UPDATE student_knowledge_followups SET status='ready',question_ids_json='["q"]'""")
     grader.return_value = ({'q': {'verdict': 'correct', 'score': 100, 'confidence': 0.65}}, 'test', '')
     await router.submit_student_followup(task['id'], answers, student)
+    result = router.student_followups(student)[0]['result']
+    assert result['mastery_after'] == 100 and 'mastery_before' not in result
     unit = router.student_learning_overview(student)['units'][0]
     assert unit['plan']['pending_points'] == 0
     assert unit['plan']['completed_points'] == 1

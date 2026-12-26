@@ -2,23 +2,63 @@
 
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { ArrowRight, CheckCircle2, Clock3, LoaderCircle, RefreshCw, Target } from 'lucide-react'
-import { startDailyTask } from '@/lib/commercial-api'
+import { startDailyTask, studentDailyPlan, type DailyTask as Task, type StudentPlan as Plan } from '@/lib/commercial-api'
 
-type Task = {
-  material_id: string
-  knowledge_point_id: string
-  name: string
-  subject: string
-  material_name: string
-  kind: 'practice' | 'review'
-  interval: number
-  status: 'pending' | 'failed' | 'ready' | 'due' | 'completed'
-}
-
-type Plan = { date: string; next_date?: string; tasks: Task[] }
 const actions = { pending: '查看进度', failed: '重新出题', ready: '开始练习', due: '开始练习', completed: '查看结果' }
+
+export function PracticeContinuation({ id }: { id: string }) {
+  const [plan, setPlan] = useState<Plan>()
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  useEffect(() => {
+    let active = true
+    studentDailyPlan().then(value => {
+      if (active) setPlan(value)
+    }).catch(() => {
+      if (active) setError('今日任务加载失败，请返回首页查看。')
+    })
+    return () => { active = false }
+  }, [id])
+
+  const tasks = plan?.tasks ?? []
+  const done = tasks.filter(task => task.status === 'completed')
+  const next = tasks.find(task => task.status === 'ready' || task.status === 'due')
+    ?? tasks.find(task => task.status !== 'completed')
+  async function proceed(task: Task) {
+    setBusy(true)
+    setError('')
+    try {
+      const opened = await startDailyTask(task.material_id, task.knowledge_point_id)
+      window.location.assign(`/student/followups?task=${encodeURIComponent(opened.id)}`)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '打开失败，请重试')
+      setBusy(false)
+    }
+  }
+
+  if (!done.some(task => task.task_id === id)) return error ? <p role="alert">{error}</p> : null
+  return (
+    <section aria-label="今日进度" className="mt-6 border-t border-[var(--border)] pt-5">
+      <p className="flex items-center gap-2 font-semibold">
+        <CheckCircle2 size={18} className="text-emerald-600" />
+        {next ? '今日已完成' : '今日任务全部完成'} {done.length}/{tasks.length}
+      </p>
+      {next ? <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
+        <span className="min-w-0 break-words text-sm">下一项：{next.material_name} · {next.name}</span>
+        <button disabled={busy} onClick={() => void proceed(next)} className="inline-flex min-h-11 items-center gap-2 rounded-lg bg-[var(--primary)] px-4 text-sm font-medium text-[var(--primary-foreground)] disabled:opacity-60">
+          {next.status === 'ready' || next.status === 'due' ? '继续练习' : actions[next.status]}
+          {busy ? <LoaderCircle size={16} className="animate-spin" /> : <ArrowRight size={16} />}
+        </button>
+      </div> : <div className="mt-3 flex flex-wrap justify-between gap-3 text-sm">
+        {plan?.next_date && <span>下次复习：{plan.next_date}</span>}
+        <Link href="/student/knowledge" className="text-[var(--primary)]">查看知识地图</Link>
+      </div>}
+      {error && <p role="alert" className="mt-2 text-sm text-red-600">{error}</p>}
+    </section>
+  )
+}
 
 export default function DailyPlan({ plan }: { plan: Plan }) {
   const router = useRouter()

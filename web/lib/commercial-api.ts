@@ -190,6 +190,24 @@ export async function uploadStudentAssessmentAttachment(assessmentId: string, fi
   return parse(await fetch(apiUrl(`/api/v1/commercial/student/assessments/${encodeURIComponent(assessmentId)}/attachments`), { method: 'POST', credentials: 'include', body }))
 }
 
+export type DailyTask = {
+  material_id: string
+  knowledge_point_id: string
+  task_id: string | null
+  name: string
+  subject: string
+  material_name: string
+  kind: 'practice' | 'review'
+  interval: number
+  status: 'pending' | 'failed' | 'ready' | 'due' | 'completed'
+}
+
+export type StudentPlan = { date: string; next_date: string | null; tasks: DailyTask[] }
+
+export async function studentDailyPlan(): Promise<StudentPlan> {
+  return parse(await fetch(apiUrl('/api/v1/commercial/student/daily-plan'), { credentials: 'include', cache: 'no-store' }))
+}
+
 export async function startDailyTask(materialId: string, pointId: string): Promise<{ id: string }> {
   const path = `/api/v1/commercial/student/daily-plan/${encodeURIComponent(materialId)}/${encodeURIComponent(pointId)}/start`
   return parse(await apiFetch(apiUrl(path), { method: 'POST', credentials: 'include' }))

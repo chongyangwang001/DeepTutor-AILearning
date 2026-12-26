@@ -2,6 +2,7 @@ from __future__ import annotations
 import json
 import math
 import os
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from typing import Any
 import httpx
@@ -30,7 +31,7 @@ class CommercialService:
         points=max(int(snapshot['global_minimum']),int(snapshot['feature_minimum']),variable+int(snapshot['fixed_points']))
         return round(cost,8), points
 
-    def reserve(self, request_id:str, campus_id:str, staff_id:str, device_id:str, model:str, feature:str, estimated_input:int, max_output:int) -> dict[str,Any]:
+    def reserve(self, request_id:str, campus_id:str, staff_id:str, device_id:str, model:str, feature:str, estimated_input:int, max_output:int, *, student: bool = False) -> dict[str,Any]:
         with self.db.transaction() as conn:
             prior=conn.execute("SELECT * FROM ai_requests WHERE request_id=?",(request_id,)).fetchone()
             if prior: return {"duplicate":True, **dict(prior)}
@@ -42,12 +43,20 @@ class CommercialService:
             else: monthly_used=campus['monthly_used']
             snap=self.current_pricing(conn,model,feature,float(campus['price_multiplier']))
             _, reserve_points=self.calculate(snap,max(estimated_input,1),max(max_output,1))
-            staff=conn.execute("SELECT daily_limit FROM staff_accounts WHERE id=? AND campus_id=? AND status='active'",(staff_id,campus_id)).fetchone()
-            if not staff: raise BillingError("员工账号不存在或已停用")
+            account_table = 'student_accounts' if student else 'staff_accounts'
+            staff=conn.execute(f"SELECT daily_limit FROM {account_table} WHERE id=? AND campus_id=? AND status='active'",(staff_id,campus_id)).fetchone()
+            if not staff: raise BillingError("账号不存在或已停用")
+            if student:
+                pending = conn.execute("""SELECT COALESCE(SUM(frozen_points),0) FROM ai_requests
+                    WHERE campus_id=? AND status='pending'""", (campus_id,)).fetchone()[0]
+                monthly_used += pending
             if staff['daily_limit']:
                 day=datetime.now(UTC).strftime('%Y-%m-%d')+'%'
                 used=conn.execute("SELECT COALESCE(SUM(actual_points),0) used FROM ai_requests WHERE staff_id=? AND status='success' AND created_at LIKE ?",(staff_id,day)).fetchone()['used']
-                if used+reserve_points>staff['daily_limit']: raise BillingError("已超过员工每日点数上限")
+                if student:
+                    used += conn.execute("""SELECT COALESCE(SUM(frozen_points),0) FROM ai_requests
+                        WHERE staff_id=? AND status='pending' AND created_at LIKE ?""", (staff_id, day)).fetchone()[0]
+                if used+reserve_points>staff['daily_limit']: raise BillingError("已超过每日点数上限")
             available=int(campus['balance'])-int(campus['frozen'])
             if available < reserve_points: raise BillingError(f"余额不足，需要预留 {reserve_points} 点，可用 {available} 点")
             if campus['monthly_budget'] and monthly_used+reserve_points>campus['monthly_budget']: raise BillingError("已超过校区月度预算")
@@ -56,12 +65,15 @@ class CommercialService:
             conn.execute("INSERT INTO ai_requests VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",(rid,request_id,campus['organization_id'],campus_id,staff_id,device_id,feature,model,'pending',0,0,0,reserve_points,0,json.dumps(snap,ensure_ascii=False),'',utcnow(),''))
             return {"id":rid,"request_id":request_id,"frozen_points":reserve_points,"snapshot":snap,"wallet_id":campus['wallet_id'],"duplicate":False}
 
-    def settle(self, request_id:str, input_tokens:int, output_tokens:int) -> dict[str,Any]:
-        with self.db.transaction() as conn:
+    def settle(self, request_id:str, input_tokens:int, output_tokens:int, *, transaction=None) -> dict[str,Any]:
+        with (nullcontext(transaction) if transaction is not None else self.db.transaction()) as conn:
             req=conn.execute("SELECT * FROM ai_requests WHERE request_id=?",(request_id,)).fetchone()
             if not req: raise BillingError("计费请求不存在")
             if req['status']=='success': return dict(req)
+            if req['status'] != 'pending': raise BillingError('请求已经结束')
             snap=json.loads(req['pricing_snapshot']); cost,points=self.calculate(snap,input_tokens,output_tokens)
+            if transaction is not None and points > req['frozen_points']:
+                raise BillingError('实际用量超出预留额度')
             wallet=conn.execute("SELECT * FROM wallets WHERE organization_id=?",(req['organization_id'],)).fetchone()
             frozen=max(0,int(wallet['frozen'])-int(req['frozen_points']))
             if int(wallet['balance']) < points: raise BillingError("结算时余额不足")

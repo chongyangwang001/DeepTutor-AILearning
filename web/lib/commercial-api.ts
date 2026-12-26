@@ -190,6 +190,26 @@ export async function uploadStudentAssessmentAttachment(assessmentId: string, fi
   return parse(await fetch(apiUrl(`/api/v1/commercial/student/assessments/${encodeURIComponent(assessmentId)}/attachments`), { method: 'POST', credentials: 'include', body }))
 }
 
+export async function startDailyTask(materialId: string, pointId: string): Promise<{ id: string }> {
+  const path = `/api/v1/commercial/student/daily-plan/${encodeURIComponent(materialId)}/${encodeURIComponent(pointId)}/start`
+  return parse(await apiFetch(apiUrl(path), { method: 'POST', credentials: 'include' }))
+}
+
+export type MicroLesson = {
+  focus: string
+  steps: string[]
+  example: string
+  options: string[]
+  correct_index: number
+  hint: string
+  explanation: string
+}
+
+export async function studentMicroLesson(id: string): Promise<MicroLesson> {
+  const path = `/api/v1/commercial/student/followups/${encodeURIComponent(id)}/lesson`
+  return parse(await apiFetch(apiUrl(path), { method: 'POST' }))
+}
+
 export async function studentFollowups() {
   return parse(await fetch(apiUrl('/api/v1/commercial/student/followups'), { credentials: 'include' }))
 }

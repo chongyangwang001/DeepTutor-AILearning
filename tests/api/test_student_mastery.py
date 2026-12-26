@@ -1,3 +1,4 @@
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -35,6 +36,73 @@ def test_unknown_stage_can_start_and_resume(student):
     paper = router.start_initial_assessment(student)
     assert router.start_student_paper('paper', student)['id'] == paper['id']
     assert router.db.one('SELECT learning_stage FROM student_assessments')['learning_stage'] == 'unknown'
+
+
+@pytest.mark.asyncio
+async def test_daily_review_schedule_and_submission(student, monkeypatch):
+    now = '2026-12-25T15:59:00+00:00'
+    monkeypatch.setattr(router, 'utcnow', lambda: now)
+    grader = AsyncMock(return_value=({'q': {'verdict': 'correct', 'score': 100, 'confidence': 1}}, 'test', ''))
+    monkeypatch.setattr(router, '_ai_grade_assessment', grader)
+    with router.db.transaction() as conn:
+        conn.execute("UPDATE knowledge_points SET description='加法原理' WHERE id='a'")
+        conn.execute("UPDATE material_questions SET explanation='两个一相加得到二',question_type='填空'")
+    answers = router.AssessmentSubmit(answers=[{'question_id': 'q', 'answer': '2'}])
+    paper = router.start_initial_assessment(student)
+    await router.submit_question_assessment(paper['id'], answers, student)
+
+    def plan():
+        return router.student_learning_overview(student)['daily_plan']
+
+    assert plan() == {'date': '2026-12-25', 'tasks': [], 'next_date': '2026-12-26'}
+    for timestamp, interval, next_date in [
+        ('2026-12-25T16:00:00+00:00', 1, '2026-12-29'),
+        ('2026-12-29T01:00:00+00:00', 3, '2027-01-05'),
+        ('2027-01-05T01:00:00+00:00', 7, '2027-01-06'),
+    ]:
+        now = timestamp
+        task, = plan()['tasks']
+        assert (task['kind'], task['interval'], task['status']) == ('review', interval, 'due')
+        opened = await router.start_daily_task('m', 'a', student)
+        assert await router.start_daily_task('m', 'a', student) == opened
+        active = next(t for t in router.student_followups(student) if t['id'] == opened['id'])
+        assert active['lesson'] == '加法原理'
+        assert 'explanation' not in active['question']
+        if interval == 7:
+            grader.return_value = ({'q': {'verdict': 'incorrect', 'score': 0, 'confidence': 1}}, 'test', '')
+        await router.submit_student_followup(opened['id'], answers, student)
+        assert plan()['tasks'][0]['status'] == 'completed'
+        assert plan()['next_date'] == next_date
+        assert router.student_followups(student)[0]['result']['explanation'] == '两个一相加得到二'
+    now = '2027-01-06T01:00:00+00:00'
+    assert plan()['tasks'][0]['kind'] == 'practice'
+    with router.db.transaction() as conn:
+        conn.execute("UPDATE student_materials SET status='inactive'")
+    assert plan()['tasks'] == []
+    with pytest.raises(router.HTTPException, match='学习计划已更新'):
+        await router.start_daily_task('m', 'a', student)
+
+
+@pytest.mark.asyncio
+async def test_daily_retry_reuses_failed_task(student, monkeypatch):
+    monkeypatch.setattr(router, '_ai_grade_assessment', AsyncMock(return_value=({}, 'test', '')))
+    paper = router.start_initial_assessment(student)
+    answers = router.AssessmentSubmit(answers=[{'question_id': 'q', 'answer': '3'}])
+    await router.submit_question_assessment(paper['id'], answers, student)
+    task, = router.student_learning_overview(student)['daily_plan']['tasks']
+    assert task['status'] == 'pending'
+    with router.db.transaction() as conn:
+        conn.execute("UPDATE student_knowledge_followups SET status='failed'")
+    assert await router.start_daily_task('m', 'a', student) == {'id': task['task_id']}
+    ready, = router.student_followups(student)
+    assert ready['status'] == 'ready'
+    retake = router.start_student_paper('paper', student)
+    correct = router.AssessmentSubmit(answers=[{'question_id': 'q', 'answer': '2'}])
+    await router.submit_question_assessment(retake['id'], correct, student)
+    assert router.student_followups(student) == []
+    assert router.student_learning_overview(student)['daily_plan']['tasks'] == []
+    with pytest.raises(router.HTTPException, match='追踪题还没有准备好'):
+        await router.submit_student_followup(ready['id'], answers, student)
 
 
 @pytest.mark.asyncio
@@ -91,3 +159,87 @@ async def test_reliable_followup_resolves_pending_without_zero_baseline(student,
     assert unit['plan']['completed_points'] == 1
     assert unit['progress_percent'] == 100
     assert router.db.one('SELECT progress_percent FROM student_subject_progress')['progress_percent'] == 100
+
+
+@pytest.fixture
+def lesson_task(student, monkeypatch):
+    paper = router.start_initial_assessment(student)
+    with router.db.transaction() as conn:
+        conn.executescript("""
+            INSERT INTO wallets VALUES('w','o',5000,0,'');
+            UPDATE material_questions SET answer='secret-answer';
+            UPDATE student_assessments SET status='completed';
+            INSERT INTO student_learning_records VALUES('r','s','m','数学','initial_assessment','a',0,
+                '{"scores":[{"verdict":"incorrect","feedback":"检查进位"}]}','');
+        """)
+        conn.execute("""INSERT INTO student_knowledge_followups
+            (id,student_id,material_id,knowledge_point_id,assessment_id,status,question_ids_json,created_at)
+            VALUES('task','s','m','a',?,'ready','["q"]','')""", (paper['id'],))
+        conn.execute("UPDATE student_learning_records SET detail=json_set(detail,'$.assessment_id',?)", (paper['id'],))
+        conn.execute("UPDATE student_assessment_questions SET is_correct=0,student_answer='3'")
+    lesson = {'focus': '进位加法', 'steps': ['先算个位', '满十进一'], 'example': '8+3=?',
+              'options': ['10', '11', '12'], 'correct_index': 1, 'hint': '先凑十', 'explanation': '8+2+1=11'}
+    model = AsyncMock(return_value={'output_text': json.dumps(lesson), 'usage': {'prompt_tokens': 100, 'completion_tokens': 120}})
+    monkeypatch.setattr(router.CommercialService, 'call_newapi', model)
+    return model
+
+
+@pytest.mark.asyncio
+async def test_lesson_cached_and_billed_once(student, lesson_task, monkeypatch):
+    lesson = await router.student_micro_lesson('task', student)
+    assert lesson['focus'] == '进位加法'
+    messages = str(lesson_task.await_args.args[1])
+    assert '检查进位' in messages and 'secret-answer' not in messages
+    context = json.loads(lesson_task.await_args.args[1][1]['content'])
+    assert context['prior_attempt']['student_answer'] == '3'
+    assert await router.student_micro_lesson('task', student) == lesson
+    assert router.db.one('SELECT SUM(attempts) n FROM student_knowledge_mastery')['n'] == 0
+    monkeypatch.setattr(router, '_ai_grade_assessment', AsyncMock(return_value=({}, 'test', '')))
+    answers = router.AssessmentSubmit(answers=[{'question_id': 'q', 'answer': 'secret-answer'}])
+    await router.submit_student_followup('task', answers, student)
+    assert router.student_followups(student)[0]['result']['micro_lesson'] == lesson
+    assert await router.student_micro_lesson('task', student) == lesson
+    lesson_task.assert_awaited_once()
+    assert router.db.one('SELECT COUNT(*) n FROM wallet_ledger')['n'] == 1
+    assert router.db.one('SELECT frozen FROM wallets')['frozen'] == 0
+
+
+@pytest.mark.asyncio
+async def test_lesson_failure_releases_reservation_and_allows_retry(student, lesson_task):
+    valid = lesson_task.return_value
+    lesson_task.return_value = {'output_text': '{"steps":[]}'}
+    with pytest.raises(router.HTTPException) as error:
+        await router.student_micro_lesson('task', student)
+    assert error.value.status_code == 502
+    assert router.db.one('SELECT frozen,balance FROM wallets') == {'frozen': 0, 'balance': 5000}
+    assert 'micro_lesson' not in router.student_followups(student)[0]['result']
+    lesson_task.return_value = valid
+    assert (await router.student_micro_lesson('task', student))['correct_index'] == 1
+
+
+@pytest.mark.asyncio
+async def test_lesson_rejects_wrong_student_and_insufficient_budget(student, lesson_task):
+    with pytest.raises(router.HTTPException) as error:
+        await router.student_micro_lesson('task', SimpleNamespace(user_id='another'))
+    assert error.value.status_code == 404
+    with router.db.transaction() as conn:
+        conn.execute('UPDATE wallets SET balance=0')
+    with pytest.raises(router.HTTPException) as error:
+        await router.student_micro_lesson('task', student)
+    assert error.value.status_code == 403
+    lesson_task.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_lesson_discards_late_response_after_retake(student, lesson_task):
+    async def delayed(*args):
+        with router.db.transaction() as conn:
+            conn.execute("UPDATE student_knowledge_followups SET status='superseded'")
+        return lesson_task.return_value
+
+    lesson_task.side_effect = delayed
+    with pytest.raises(router.HTTPException) as error:
+        await router.student_micro_lesson('task', student)
+    assert error.value.status_code == 409
+    assert router.db.one('SELECT frozen,balance FROM wallets') == {'frozen': 0, 'balance': 5000}
+    assert router.db.one('SELECT status FROM ai_requests')['status'] == 'failed'

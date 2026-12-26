@@ -6,6 +6,7 @@ import json
 import mimetypes
 import re
 import logging
+from contextlib import closing
 from pathlib import Path
 
 import httpx
@@ -19,6 +20,8 @@ from deeptutor.api.routers.auth import require_admin, require_auth
 from deeptutor.services.auth import TokenPayload, authenticate_stored_user, create_token, hash_password
 
 from .db import get_commercial_db, new_id, utcnow
+from .daily_plan import daily_plan
+from .micro_lesson import MicroLesson, lesson_messages
 from .learning import drop_orphan_draft_points, extract_document_outline, extract_document_text, process_material
 from .organization_campuses import build_organization_campus_router
 
@@ -590,12 +593,15 @@ async def _run_followup_generation(
             conn.execute("INSERT INTO material_question_sets VALUES (?,?,?,?,?,?,?,?,?,?,?)", (set_id, material_id, f"{material['name']}知识点追踪题", version, "published", 1, "system_followup", "", "", now, now))
             conn.execute("INSERT INTO material_questions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (question_id, set_id, material_id, point_id, qtype, stem, json.dumps(options, ensure_ascii=False), answer, explanation, difficulty, 0, "published", now, now))
             conn.execute("INSERT OR IGNORE INTO material_question_knowledge_points (question_id,knowledge_point_id,role,weight) VALUES (?,?,?,?)", (question_id, point_id, "primary", 1.0))
-            conn.execute("UPDATE student_knowledge_followups SET status='ready',question_ids_json=?,result_json=? WHERE id=?", (json.dumps([question_id]), json.dumps({"question_id": question_id, "knowledge_point": point['name'], "message": "系统已生成新的追踪题，请完成后再次确认掌握程度"}, ensure_ascii=False), followup_id))
+            conn.execute("""UPDATE student_knowledge_followups SET status='ready',question_ids_json=?,
+                result_json=json_patch(result_json,?) WHERE id=? AND status='pending'""",
+                (json.dumps([question_id]), json.dumps({'question_id': question_id, 'knowledge_point': point['name'],
+                 'error': None, 'message': '系统已生成新的追踪题，请完成后再次确认掌握程度'}, ensure_ascii=False), followup_id))
     except Exception as exc:
         logger.warning("Follow-up generation failed for %s: %s", followup_id, exc)
         with db.transaction() as conn:
             conn.execute(
-                "UPDATE student_knowledge_followups SET status='failed',result_json=? WHERE id=?",
+                "UPDATE student_knowledge_followups SET status='failed',result_json=json_patch(result_json,?) WHERE id=? AND status='pending'",
                 (json.dumps({"error": "系统暂时无法生成追踪题，请稍后重试"}, ensure_ascii=False), followup_id),
             )
 
@@ -2533,7 +2539,57 @@ def student_learning_overview(session: TokenPayload = Depends(require_student_au
         except json.JSONDecodeError:
             detail = {}
         record['pending'] = isinstance(detail, dict) and detail.get('status') == '待确认'
-    return {'student_id': student['id'], 'grade': student['grade'], 'first_assessment_required': bool(pending_material_ids), 'pending_material_ids': pending_material_ids, 'units': units, 'records': records, 'followups': followups}
+    with closing(db.connect()) as conn:
+        plan = daily_plan(conn, student['id'], utcnow())
+    return {'student_id': student['id'], 'grade': student['grade'], 'first_assessment_required': bool(pending_material_ids),
+            'pending_material_ids': pending_material_ids, 'units': units, 'records': records,
+            'followups': followups, 'daily_plan': plan}
+
+
+@router.post('/student/daily-plan/{material_id}/{point_id}/start')
+async def start_daily_task(material_id: str, point_id: str, session: TokenPayload = Depends(require_student_auth)):
+    student_id = _student_learning_context(session)['student']['id']
+    now = utcnow()
+    with db.transaction() as conn:
+        # The full follow-up list also offers retry for failed tasks beyond today's shortlist.
+        tasks = daily_plan(conn, student_id, now, include_all=True)['tasks']
+        task = next((t for t in tasks if t['material_id'] == material_id and t['knowledge_point_id'] == point_id), None)
+        if not task:
+            raise HTTPException(409, '学习计划已更新，请返回首页查看今日任务')
+        if task['status'] in ('ready', 'pending', 'completed'):
+            return {'id': task['task_id']}
+        if task['status'] == 'failed':
+            task_id = task['task_id']
+            assessment_id = conn.execute("SELECT assessment_id FROM student_knowledge_followups WHERE id=?", (task_id,)).fetchone()[0]
+            conn.execute("UPDATE student_knowledge_followups SET status='pending' WHERE id=?", (task_id,))
+        else:
+            assessment = conn.execute("""SELECT a.id FROM student_assessments a, json_each(a.material_ids) material
+                WHERE a.student_id=? AND a.status='completed' AND material.value=?
+                ORDER BY a.completed_at DESC LIMIT 1""", (student_id, material_id)).fetchone()
+            if not assessment:
+                raise HTTPException(409, '请先完成教材测评')
+            assessment_id = assessment['id']
+            task_id = new_id('followup')
+            detail = {'kind': task['kind'], 'interval': task['interval']}
+            conn.execute("""INSERT INTO student_knowledge_followups
+                (id,student_id,material_id,knowledge_point_id,assessment_id,result_json,created_at)
+                VALUES (?,?,?,?,?,?,?)""", (task_id, student_id, material_id, point_id, assessment_id, json.dumps(detail), now))
+        # Keep unseen exam questions out of the practice queue.
+        question = conn.execute("""SELECT q.id FROM material_questions q
+            JOIN material_question_sets qs ON qs.id=q.set_id
+            WHERE q.material_id=? AND q.knowledge_point_id=? AND qs.status='published'
+            AND qs.generated_by NOT IN ('system','system_followup') AND q.answer<>''
+            AND EXISTS(SELECT 1 FROM student_assessment_questions aq JOIN student_assessments a
+                ON a.id=aq.assessment_id WHERE aq.question_id=q.id AND a.student_id=? AND a.status='completed')
+            ORDER BY (SELECT MAX(f.completed_at) FROM student_knowledge_followups f WHERE f.student_id=?
+                AND f.status='completed' AND json_extract(f.question_ids_json,'$[0]')=q.id),
+                qs.version DESC,q.order_index LIMIT 1""", (material_id, point_id, student_id, student_id)).fetchone()
+        if question:
+            conn.execute("""UPDATE student_knowledge_followups SET status='ready',question_ids_json=?,
+                result_json=json_remove(result_json,'$.error') WHERE id=?""", (json.dumps([question['id']]), task_id))
+    if not question:
+        _spawn(_run_followup_generation(task_id, student_id, material_id, assessment_id, point_id))
+    return {'id': task_id}
 
 def _eligible_paper_context(session: TokenPayload):
     context = _student_learning_context(session)
@@ -2786,6 +2842,8 @@ async def submit_question_assessment(assessment_id: str, body: AssessmentSubmit,
     now = utcnow(); results: dict[str, list[tuple[int, int, str, str, float, str]]] = {}; material_by_point: dict[str, str] = {}
     answer_results: list[dict[str, Any]] = []
     with db.transaction() as conn:
+        if not conn.execute("SELECT 1 FROM student_assessments WHERE id=? AND status='in_progress'", (assessment_id,)).fetchone():
+            raise HTTPException(409, '试卷已提交，请刷新学习计划')
         for answer in body.answers:
             question = by_id[answer.question_id]
             fallback_correct = _answer_correct(str(question['question_type']), question['answer'], answer.answer)
@@ -2860,6 +2918,10 @@ async def submit_question_assessment(assessment_id: str, body: AssessmentSubmit,
             conn.execute("INSERT INTO student_learning_records VALUES (?,?,?,?,?,?,?,?,?)",
                 (new_id('learning_record'), student['id'], material_id, row['subject'] or '综合学习',
                  activity, point_id, mastery, json.dumps(detail, ensure_ascii=False), now))
+            conn.execute("""UPDATE student_knowledge_followups SET status='superseded'
+                WHERE student_id=? AND material_id=? AND knowledge_point_id=?
+                AND status IN ('pending','ready','failed') AND assessment_id<>?""",
+                (student['id'], material_id, point_id, assessment_id))
             if pending or mastery < 60:
                 existing = conn.execute("SELECT id FROM student_knowledge_followups WHERE student_id=? AND assessment_id=? AND knowledge_point_id=? AND status IN ('pending','ready')", (student['id'], assessment_id, point_id)).fetchone()
                 if not existing:
@@ -2922,11 +2984,14 @@ def student_followups(session: TokenPayload = Depends(require_student_auth)):
         raise HTTPException(403, "当前不是有效的学生账号")
     rows = db.query("""SELECT f.id,f.material_id,f.knowledge_point_id,f.assessment_id,f.status,
         f.question_ids_json,f.result_json,f.created_at,f.completed_at,
-        m.name material_name,m.subject,m.grade,m.term,kp.name knowledge_point_name
+        m.name material_name,m.subject,m.grade,m.term,kp.name knowledge_point_name,kp.description AS lesson
         FROM student_knowledge_followups f
         JOIN learning_materials m ON m.id=f.material_id
         JOIN knowledge_points kp ON kp.id=f.knowledge_point_id
         WHERE f.student_id=? AND f.status IN ('pending','ready','failed','completed')
+        AND (f.status='completed' OR (kp.status='published' AND m.status='published' AND EXISTS(
+            SELECT 1 FROM student_materials sm WHERE sm.student_id=f.student_id
+            AND sm.material_id=f.material_id AND sm.status='active')))
         ORDER BY CASE f.status WHEN 'ready' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END, f.created_at DESC""", (student['id'],))
     output = []
     for row in rows:
@@ -2947,6 +3012,87 @@ def student_followups(session: TokenPayload = Depends(require_student_auth)):
         row['question'] = _followup_question_view(question, material) if question else None
         output.append(row)
     return output
+
+
+_LESSONS_IN_PROGRESS: set[str] = set()
+
+
+@router.post('/student/followups/{followup_id}/lesson')
+async def student_micro_lesson(followup_id: str, session: TokenPayload = Depends(require_student_auth)):
+    task = db.one("""SELECT f.student_id,f.material_id,f.knowledge_point_id,f.result_json,f.status,
+        s.campus_id,m.grade,m.subject,kp.name,kp.description
+        FROM student_knowledge_followups f JOIN student_accounts s ON s.id=f.student_id
+        JOIN student_materials sm ON sm.student_id=s.id AND sm.material_id=f.material_id
+        JOIN learning_materials m ON m.id=f.material_id JOIN knowledge_points kp ON kp.id=f.knowledge_point_id
+        WHERE f.id=? AND s.auth_user_id=? AND s.status='active' AND sm.status='active'
+        AND m.status='published' AND kp.status='published' AND f.status IN ('ready','completed')""",
+        (followup_id, session.user_id))
+    if not task:
+        raise HTTPException(404, '当前练习不可用，请返回今日学习')
+    cached = json.loads(task['result_json']).get('micro_lesson')
+    if cached:
+        return cached
+    if task['status'] != 'ready':
+        raise HTTPException(409, '本次练习已结束，请查看题目解析')
+    if followup_id in _LESSONS_IN_PROGRESS:
+        raise HTTPException(409, '正在准备微课，请稍后再打开')
+    previous = db.one("""SELECT r.score,r.detail,f.result_json,
+        json_extract(CASE WHEN json_valid(r.detail) THEN r.detail ELSE '{}' END,'$.assessment_id') AS assessment_id
+        FROM student_learning_records r
+        LEFT JOIN student_knowledge_followups f ON f.student_id=r.student_id
+        AND f.id=json_extract(CASE WHEN json_valid(r.detail) THEN r.detail ELSE '{}' END,'$.followup_id')
+        WHERE r.student_id=? AND r.material_id=? AND r.knowledge_point_id=? AND json_valid(r.detail)
+        ORDER BY r.created_at DESC,r.rowid DESC LIMIT 1""",
+        (task['student_id'], task['material_id'], task['knowledge_point_id']))
+    mistake = None
+    if previous and previous['assessment_id'] and not previous['result_json']:
+        mistake = db.one("""SELECT q.stem,q.options_json,aq.student_answer FROM student_assessment_questions aq
+            JOIN student_assessments a ON a.id=aq.assessment_id JOIN material_questions q ON q.id=aq.question_id
+            WHERE a.id=? AND a.student_id=? AND a.status='completed' AND aq.is_correct=0 AND q.material_id=?
+            AND (q.knowledge_point_id=? OR EXISTS (SELECT 1 FROM material_question_knowledge_points link
+                WHERE link.question_id=q.id AND link.knowledge_point_id=?)) ORDER BY q.order_index LIMIT 1""",
+            (previous['assessment_id'], task['student_id'], task['material_id'], task['knowledge_point_id'], task['knowledge_point_id']))
+    policy = get_model_policy(db)
+    feature = 'personalized_teaching' if any(f['code'] == 'personalized_teaching' for f in policy['features']) else 'chat'
+    model = policy['feature_models'].get(feature) or policy['default_model']
+    if not model or model not in policy['enabled_models'] or model not in policy['priced_models']:
+        raise HTTPException(503, '微课模型暂不可用，可以先独立练习')
+    messages = lesson_messages(task, previous, mistake)
+    limit = 1300
+    estimated = sum(len(m['content'].encode()) for m in messages) + 64
+    request_id = new_id('lesson')
+    billing = CommercialService(db)
+    try:
+        billing.reserve(request_id, task['campus_id'], task['student_id'], '', model, feature, estimated, limit, student=True)
+    except BillingError as exc:
+        raise HTTPException(403, '微课暂不可用，请联系老师检查账户额度或模型配置') from exc
+    _LESSONS_IN_PROGRESS.add(followup_id)
+    try:
+        response = await billing.call_newapi(model, messages, limit, 0.25)
+        text = _response_text(response)
+        lesson = MicroLesson.model_validate(_parse_json_payload(text))
+        usage = response.get('usage') or {}
+        inputs = int(usage.get('prompt_tokens') or usage.get('input_tokens') or 0)
+        outputs = int(usage.get('completion_tokens') or usage.get('output_tokens') or 0)
+        if inputs <= 0 or outputs <= 0:
+            raise ValueError('missing usage')
+        # Only charge if this request publishes the first lesson for a still-open task.
+        with db.transaction() as conn:
+            saved = conn.execute("""UPDATE student_knowledge_followups SET result_json=json_set(result_json,'$.micro_lesson',json(?))
+                WHERE id=? AND student_id=? AND status='ready' AND json_extract(result_json,'$.micro_lesson') IS NULL""",
+                (lesson.model_dump_json(), followup_id, task['student_id']))
+            if not saved.rowcount:
+                raise HTTPException(409, '练习已更新，请刷新页面')
+            billing.settle(request_id, inputs, outputs, transaction=conn)
+        return lesson.model_dump()
+    except (asyncio.CancelledError, HTTPException):
+        billing.fail(request_id, '微课请求取消或任务已更新')
+        raise
+    except Exception as exc:
+        billing.fail(request_id, '微课生成失败')
+        raise HTTPException(502, '微课暂时无法生成，可以先做练习或稍后重试') from exc
+    finally:
+        _LESSONS_IN_PROGRESS.discard(followup_id)
 
 
 @router.post("/student/followups/{followup_id}/submit")
@@ -3006,6 +3152,7 @@ async def submit_student_followup(followup_id: str, body: AssessmentSubmit, sess
     except (TypeError, json.JSONDecodeError):
         result_json = {}
     result_json.update({
+        'explanation': question['explanation'], 'stem': question['stem'],
         'question_id': str(question['id']), 'answer': answer.answer, 'score': score,
         'verdict': verdict, 'confidence': confidence, 'feedback': feedback,
         'likely_reason': str(grade.get('likely_reason') or grade.get('possible_reasoning') or '')[:800] if verdict != 'correct' else '',
@@ -3024,7 +3171,10 @@ async def submit_student_followup(followup_id: str, body: AssessmentSubmit, sess
             result_json['next_step'] = f"先检查前置知识：{next_prerequisite['name']}"
         else:
             result_json['next_step'] = '继续巩固当前知识点'
+    created_id = None
     with db.transaction() as conn:
+        if not conn.execute("SELECT 1 FROM student_knowledge_followups WHERE id=? AND status='ready'", (followup_id,)).fetchone():
+            raise HTTPException(409, '本题已提交，请刷新学习计划')
         mastery_row = conn.execute("""SELECT sm.id,sm.mastery,sm.status,m.subject
             FROM student_knowledge_mastery sm JOIN learning_materials m ON m.id=sm.material_id
             WHERE sm.student_id=? AND sm.material_id=? AND sm.knowledge_point_id=?""", (student['id'], followup['material_id'], point_id)).fetchone()
@@ -3040,20 +3190,20 @@ async def submit_student_followup(followup_id: str, body: AssessmentSubmit, sess
                 correct_attempts=correct_attempts+?,status=?,last_tested_at=?,updated_at=? WHERE id=?""",
                 (mastery, int(verdict == 'correct'), status, now, now, mastery_row['id']))
             detail = {'score': score, 'verdict': verdict, 'confidence': confidence, 'status': status,
+                      'kind': result_json.get('kind', 'practice'),
                       'assessment_id': followup['assessment_id'], 'followup_id': followup_id}
             conn.execute("INSERT INTO student_learning_records VALUES (?,?,?,?,?,?,?,?,?)",
                 (new_id('learning_record'), student['id'], followup['material_id'], mastery_row['subject'] or '综合学习',
                  'followup_assessment', point_id, mastery, json.dumps(detail, ensure_ascii=False), now))
             _refresh_progress(conn, student['id'], followup['material_id'], now)
-        conn.execute("UPDATE student_knowledge_followups SET status='completed',result_json=?,completed_at=? WHERE id=?", (json.dumps(result_json, ensure_ascii=False), now, followup_id))
+        conn.execute("UPDATE student_knowledge_followups SET status='completed',result_json=json_patch(result_json,?),completed_at=? WHERE id=?", (json.dumps(result_json, ensure_ascii=False), now, followup_id))
         if next_prerequisite:
             exists = conn.execute("SELECT id FROM student_knowledge_followups WHERE student_id=? AND assessment_id=? AND knowledge_point_id=? AND status IN ('pending','ready')", (student['id'], followup['assessment_id'], next_prerequisite['id'])).fetchone()
             if not exists:
-                conn.execute("INSERT INTO student_knowledge_followups (id,student_id,material_id,knowledge_point_id,assessment_id,status,result_json,created_at) VALUES (?,?,?,?,?,?,?,?)", (new_id('followup'), student['id'], followup['material_id'], next_prerequisite['id'], followup['assessment_id'], 'pending', json.dumps({'reason': f"当前知识点验证未稳定，系统自动追查前置知识：{next_prerequisite['name']}", 'source_followup_id': followup_id}, ensure_ascii=False), now))
-    if next_prerequisite:
-        created = db.one("SELECT id FROM student_knowledge_followups WHERE student_id=? AND assessment_id=? AND knowledge_point_id=? ORDER BY created_at DESC LIMIT 1", (student['id'], followup['assessment_id'], next_prerequisite['id']))
-        if created:
-            _spawn(_run_followup_generation(str(created['id']), student['id'], str(followup['material_id']), str(followup['assessment_id']), str(next_prerequisite['id'])))
+                created_id = new_id('followup')
+                conn.execute("INSERT INTO student_knowledge_followups (id,student_id,material_id,knowledge_point_id,assessment_id,status,result_json,created_at) VALUES (?,?,?,?,?,?,?,?)", (created_id, student['id'], followup['material_id'], next_prerequisite['id'], followup['assessment_id'], 'pending', json.dumps({'reason': f"当前知识点验证未稳定，系统自动追查前置知识：{next_prerequisite['name']}", 'source_followup_id': followup_id}, ensure_ascii=False), now))
+    if created_id:
+        _spawn(_run_followup_generation(created_id, student['id'], followup['material_id'], followup['assessment_id'], next_prerequisite['id']))
     message = '追踪测评已完成，系统将先检查相关前置知识。' if next_prerequisite else '追踪测评已完成，系统已更新你的学习计划。'
     if verdict == 'uncertain':
         message = feedback

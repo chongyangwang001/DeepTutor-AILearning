@@ -7,6 +7,7 @@ import { ArrowRight, BookOpen, CheckCircle2, ClipboardList, GraduationCap, LogOu
 import { apiFetch, apiUrl } from "@/lib/api";
 import { studentLearningOverview, studentMe } from "@/lib/commercial-api";
 import { cn } from "@/features/commercial/components";
+import DailyPlan from "@/features/commercial/DailyPlan";
 
 type Student = { id:string; display_name:string; student_no:string; grade:string; campus:string; organization:string; materials?: Array<{id:string;name:string;subject:string;term:string}>; initial_assessment_required?: boolean };
 type NextStep = { title:string; detail:string; href:string; button:string };
@@ -30,11 +31,7 @@ function activityLabel(type:string) {
 function pickNextStep(student:Student, overview:any):NextStep {
   if (!student.materials?.length) return { title:"先选好你的教材", detail:"选好教材后，系统才知道给你出哪些题。", href:"/student/materials", button:"去选教材" };
   if (overview?.first_assessment_required || student.initial_assessment_required) return { title:"做一次摸底测评", detail:"做完后系统会找出你还没掌握的知识点。", href:"/student/papers", button:"开始测评" };
-  const ready = overview?.followups?.find((f:any) => f.status === "ready");
-  if (ready) return { title:`练一练：${ready.knowledge_point_name}`, detail:"系统已经为这个知识点准备好了题目。", href:"/student/followups", button:"开始练习" };
-  if (overview?.followups?.some((f:any) => f.status === "pending")) return { title:"题目正在准备中", detail:"系统正在为你出题，稍等一会儿再刷新。", href:"/student/followups", button:"去看看" };
   if (!overview?.units?.length) return { title:"学习记录暂时不可用", detail:"请刷新页面后再查看学习建议。", href:"/student/papers", button:"查看试卷" };
-  if (overview.followups?.some((f:any) => f.status === "failed")) return { title:"追踪题生成失败", detail:"请查看任务详情，联系老师安排练习。", href:"/student/followups", button:"查看任务" };
   if (overview.units.some((u:any) => u.plan?.pending_points)) return { title:"还有知识点待确认", detail:"可以请老师核对解题过程，或重新测评。", href:"/student/papers", button:"查看试卷" };
   if (overview.units.some((u:any) => u.plan?.focus_points?.length)) return { title:"巩固薄弱知识点", detail:"看看哪些知识点需要复习，再做一次练习。", href:"/student/knowledge", button:"查看知识地图" };
   if (overview.units.some((u:any) => u.plan?.tested_points < u.plan?.total_points)) return { title:"今天学点新内容", detail:"可以先了解还没测过的知识点。", href:"/student/preview", button:"提前学" };
@@ -95,12 +92,13 @@ export default function StudentHomePage() {
     </header>
 
     <div className="mx-auto max-w-5xl space-y-8 px-4 pb-16 pt-6">
-      <section className="rounded-3xl bg-gradient-to-br from-indigo-600 to-violet-600 p-6 text-white shadow-lg sm:p-8">
+      {overview?.daily_plan?.tasks?.length ? <DailyPlan plan={overview.daily_plan} /> : <section className="rounded-3xl bg-gradient-to-br from-indigo-600 to-violet-600 p-6 text-white shadow-lg sm:p-8">
         <p className="text-sm text-white/80">{name}，你好！今天要做的是：</p>
         <h1 className="mt-2 text-2xl font-bold sm:text-3xl">{next.title}</h1>
         <p className="mt-2 text-white/85">{next.detail}</p>
+        {overview?.daily_plan?.next_date && <p className="mt-2 text-sm">下次复习：{overview.daily_plan.next_date}</p>}
         <Link href={next.href} className="mt-6 inline-flex h-14 items-center gap-2 rounded-2xl bg-white px-7 text-lg font-semibold text-indigo-700 shadow hover:bg-indigo-50">{next.button}<ArrowRight size={20}/></Link>
-      </section>
+      </section>}
 
       <section>
         <h2 className="mb-3 text-lg font-bold">我想要…</h2>

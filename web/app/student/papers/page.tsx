@@ -6,7 +6,7 @@ import { ArrowLeft, ArrowRight, BookOpen, FileText, LoaderCircle, RefreshCw } fr
 import { studentPapers } from '@/lib/commercial-api'
 import { cn, surface } from '@/features/commercial/components'
 
-type Paper = { id: string; name: string; material_name: string; subject: string; grade: string; term: string; question_count: number; initial_required: boolean; learning_stage: 'new' | 'partial' | 'unknown'; assessment?: { id: string; status: string; score: number } }
+type Paper = { adaptive_active: boolean; adaptive_limit: number; id: string; name: string; material_name: string; subject: string; grade: string; term: string; question_count: number; initial_required: boolean; learning_stage: 'new' | 'partial' | 'unknown'; assessment?: { id: string; status: string; score: number } }
 
 export default function StudentPapersPage() {
   const [papers, setPapers] = useState<Paper[]>([])
@@ -32,7 +32,16 @@ export default function StudentPapersPage() {
       return <article key={paper.id} className={surface + ' flex min-w-0 flex-col p-5 sm:p-6'}><div className="flex items-center justify-between gap-2"><span className="grid h-11 w-11 place-items-center rounded-2xl bg-[var(--primary)]/10 text-[var(--primary)]"><FileText size={22} /></span><span className={cn('rounded-full px-3 py-1 text-xs', continuing ? 'bg-blue-500/10 text-blue-600' : completed ? 'bg-emerald-500/10 text-emerald-600' : 'bg-[var(--muted)] text-[var(--muted-foreground)]')}>{continuing ? '正在作答' : completed ? `上次 ${paper.assessment?.score} 分` : paper.initial_required ? '首次测评' : '巩固练习'}</span></div>
         <p className="mt-5 text-xs text-[var(--primary)]">{paper.subject || '综合学习'} · {paper.grade} {paper.term}</p><h2 className="mt-2 break-words text-lg font-semibold leading-7">{paper.name}</h2><p className="mt-2 text-xs leading-5 text-[var(--muted-foreground)]">{paper.material_name} · {paper.learning_stage === 'new' ? '从未系统学过' : paper.learning_stage === 'partial' ? '学过一部分' : '学习情况待测评'}</p>
         <div className="mt-auto pt-6"><p className="mb-3 text-sm text-[var(--muted-foreground)]">共 {paper.question_count} 道题 · 系统会自动分析薄弱知识点</p>
-          <Link href={`/student/diagnosis?paper=${encodeURIComponent(paper.id)}`} className="flex min-h-11 items-center justify-between gap-2 rounded-xl bg-[var(--primary)] px-4 py-3 text-sm text-[var(--primary-foreground)]">{continuing ? '继续作答' : completed ? '再次练习' : '开始测评'}<ArrowRight size={16} /></Link></div></article>
+          <Link href={`/student/diagnosis?paper=${encodeURIComponent(paper.id)}&mode=adaptive`}
+            className="flex min-h-11 items-center justify-between gap-2 rounded-xl bg-[var(--primary)] px-4 py-2 text-sm text-[var(--primary-foreground)]">
+            <span>{paper.adaptive_active ? '继续自适应摸底' : '自适应摸底'} · 最多 {paper.adaptive_limit} 题</span><ArrowRight size={16} />
+          </Link>
+          <p className="my-2 text-xs leading-5 text-[var(--muted-foreground)]">每答一题，系统根据答案选择下一题。可以中途退出，下次继续。</p>
+          <Link href={`/student/diagnosis?paper=${encodeURIComponent(paper.id)}`}
+            className="flex min-h-11 items-center justify-between gap-2 rounded-xl border border-[var(--border)] px-4 text-sm">
+            {continuing ? '继续整卷作答' : completed ? '再次练习整卷' : '整卷作答或打印'}<ArrowRight size={16} />
+          </Link>
+        </div></article>
     })}</div> : !message && <section className={surface + ' px-6 py-14 text-center'}><FileText size={36} className="mx-auto text-[var(--muted-foreground)]" /><h2 className="mt-4 text-lg font-semibold">当前还没有可用试卷</h2><p className="mx-auto mt-2 max-w-md text-sm leading-7 text-[var(--muted-foreground)]">请先确认已选择当前年级的教材。教材已选但没有试卷时，请联系老师安排；试卷发布后会出现在这里。</p><Link href="/student/materials" className="mt-5 inline-flex rounded-xl border border-[var(--border)] px-5 py-3 text-sm">查看我的教材</Link></section>}
   </div></main>
 }

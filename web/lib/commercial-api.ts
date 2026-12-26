@@ -171,8 +171,8 @@ export async function studentLearningOverview() {
 export async function studentPapers() {
   return parse(await apiFetch(apiUrl('/api/v1/commercial/student/papers')))
 }
-export async function startStudentPaper(id: string) {
-  return parse(await apiFetch(apiUrl(`/api/v1/commercial/student/papers/${encodeURIComponent(id)}/start`), { method: 'POST' }))
+export async function startStudentPaper(id: string, adaptive = false) {
+  return parse(await apiFetch(apiUrl(`/api/v1/commercial/student/papers/${encodeURIComponent(id)}/${adaptive ? 'adaptive' : 'start'}`), { method: 'POST' }))
 }
 
 export async function startInitialStudentAssessment() {
@@ -197,7 +197,7 @@ export type DailyTask = {
   name: string
   subject: string
   material_name: string
-  kind: 'practice' | 'review'
+  kind: 'practice' | 'review' | 'coverage'
   interval: number
   status: 'pending' | 'failed' | 'ready' | 'due' | 'completed'
 }
@@ -232,10 +232,10 @@ export async function studentFollowups() {
   return parse(await fetch(apiUrl('/api/v1/commercial/student/followups'), { credentials: 'include' }))
 }
 
-export async function submitStudentFollowup(id: string, questionId: string, answer: string) {
+export async function submitStudentFollowup(id: string, questionId: string, answer: string, viewedLesson = false) {
   return parse(await fetch(apiUrl(`/api/v1/commercial/student/followups/${encodeURIComponent(id)}/submit`), {
     method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ answers: [{ question_id: questionId, answer }] }),
+    body: JSON.stringify({ viewed_lesson: viewedLesson, answers: [{ question_id: questionId, answer }] }),
   }))
 }
 

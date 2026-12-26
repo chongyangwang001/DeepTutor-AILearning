@@ -94,7 +94,7 @@ export default function DailyPlan({ plan }: { plan: Plan }) {
             <li key={`${task.material_id}:${task.knowledge_point_id}`} className="flex items-center gap-3 py-4">
               <Icon size={22} className={completed ? 'shrink-0 text-emerald-600' : 'shrink-0 text-indigo-600'} />
               <div className="min-w-0 flex-1 break-words">
-                <p className="text-xs text-slate-600">{task.material_name} · {review ? `${task.interval} 天复习` : '专项练习'}</p>
+                <p className="text-xs text-slate-600">{task.material_name} · {review ? `${task.interval} 天复习` : task.kind === 'coverage' ? '新知识点补测' : '专项练习'}</p>
                 <h2 className="mt-1 font-semibold">{task.name}</h2>
               </div>
               <button disabled={!!busy} onClick={() => void open(task)}

@@ -40,6 +40,8 @@ type Followup = {
   result?: {
     micro_lesson?: MicroLesson
     kind?: string
+    reason?: string
+    mastery_status?: string
     explanation?: string
     stem?: string
     answer?: string
@@ -99,6 +101,7 @@ export default function FollowupsPage() {
   const [notice, setNotice] = useState('')
   const [attachments, setAttachments] = useState<Record<string, string>>({})
   const [uploading, setUploading] = useState<string>('')
+  const viewedLessons = useRef(new Set<string>())
   const editorRefs = useRef<Record<string, HTMLTextAreaElement | null>>({})
 
   const mathSymbols = ['+', '−', '×', '÷', '=', '≠', '≤', '≥', '√', 'π', '∠', '△', '°', '²', '³', '½', '\\frac{}{}', '\\sqrt{}', '^{}', '_{}', '|x|']
@@ -187,7 +190,7 @@ export default function FollowupsPage() {
     setBusy(task.id)
     setNotice('')
     try {
-      const result = await submitStudentFollowup(task.id, task.question.question_id, answer)
+      const result = await submitStudentFollowup(task.id, task.question.question_id, answer, viewedLessons.current.has(task.id))
       await load(true)
       if (result.verdict === 'uncertain') setNotice(result.message)
       setAnswers(previous => {
@@ -228,7 +231,7 @@ export default function FollowupsPage() {
             </p>
             <h2 className="mt-1 text-lg font-semibold">{task.knowledge_point_name}</h2>
             <p className="mt-1 text-xs text-[var(--muted-foreground)]">
-              {task.result?.kind === 'review' ? '间隔复习' : '专项练习'}
+              {task.result?.kind === 'review' ? '间隔复习' : task.result?.kind === 'coverage' ? '新知识点补测' : '专项练习'}
             </p>
           </div>
           <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-amber-500/10 px-3 py-1 text-xs text-amber-700">
@@ -259,9 +262,10 @@ export default function FollowupsPage() {
         )}
         {task.status === 'ready' && question && (
           <div className="p-5 sm:p-7">
+            {task.result?.reason && <p className="mb-3 text-sm text-[var(--muted-foreground)]">{task.result.reason}</p>}
             <GuidedLesson id={task.id} cached={task.result?.micro_lesson} />
-            {task.lesson && <details className="mb-5 border-b border-[var(--border)] pb-4" open={task.result?.kind !== 'review'}>
-              <summary className="cursor-pointer text-sm font-medium text-[var(--primary)]">知识点讲解</summary>
+            {task.lesson && <details className="mb-5 border-b border-[var(--border)] pb-4" onToggle={event => { if (event.currentTarget.open) viewedLessons.current.add(task.id) }}>
+              <summary className="cursor-pointer text-sm font-medium text-[var(--primary)]">知识点讲解（查看后本题计为辅助练习）</summary>
               <div className="mt-3 text-sm leading-7"><MarkdownRenderer content={task.lesson} enableMath /></div>
             </details>}
             <div className="mb-4 flex flex-wrap items-center gap-2 text-xs text-[var(--muted-foreground)]">
@@ -445,7 +449,7 @@ export default function FollowupsPage() {
                     <p className="mt-3 flex items-center gap-2 text-sm">
                       本次知识点掌握度
                       {task.result.mastery_before != null && <>{task.result.mastery_before}% <ChevronRight size={14} aria-label="变为" /></>}
-                      <strong>{task.result.mastery_after}%</strong>
+                      <strong>{task.result.mastery_after}%</strong> {task.result.mastery_status}
                     </p>
                   )}
                   {(task.result?.stem || task.result?.explanation || task.result?.reference_answer) && (

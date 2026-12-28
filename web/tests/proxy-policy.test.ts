@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import path from "node:path";
+import nextConfig from "../next.config.js";
 
 // Unit tests for the pure middleware routing policy (web/lib/proxy-policy.ts).
 // The policy is deliberately decoupled from `next/server`, so it can be
@@ -31,6 +32,14 @@ test("isBackendPath matches /api and /ws paths only", () => {
   assert.equal(isBackendPath("/home"), false);
   assert.equal(isBackendPath("/apidocs"), false); // no trailing slash → not backend
   assert.equal(isBackendPath("/logo.png"), false);
+});
+
+test("assessment submissions can wait for grading and a fallback model", () => {
+  const modelTimeoutMs = 180_000; // Default in commercial/settings.py
+  assert.ok(
+    nextConfig.experimental.proxyTimeout > 2 * modelTimeoutMs,
+    "The proxy must allow two model attempts plus time to save the results",
+  );
 });
 
 test("operator and student portal paths are mutually identifiable", () => {

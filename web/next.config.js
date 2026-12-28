@@ -124,6 +124,9 @@ const nextConfig = {
   // silently truncated when they pass through the proxy.
   experimental: {
     proxyClientMaxBodySize: 512 * 1024 * 1024,
+    // Grading returns only after the model responds and scores are saved.
+    // Allow for retries at 180s per model instead of cutting off at 30s.
+    proxyTimeout: 10 * 60 * 1000,
   },
 
   // Move dev indicator to bottom-right corner

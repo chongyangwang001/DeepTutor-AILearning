@@ -25,7 +25,7 @@ test("launcher and application share the new health-check branding", () => {
   assert.match(read("deeptutor/api/main.py"), /Welcome to ailearning API/);
   assert.match(read("web/app/layout.tsx"), /title: "ailearning"/);
   assert.match(read("web/app/campus/page.tsx"), /ailearning/);
-  assert.match(read("启动ailearning.bat"), /start-ailearning\.ps1/);
+  assert.match(read("ailearning.bat"), /start-ailearning\.ps1/);
 });
 
 test("prebuilt deployments require the operator's own image", () => {

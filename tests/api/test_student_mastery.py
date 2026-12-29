@@ -39,6 +39,33 @@ def test_unknown_stage_can_start_and_resume(student):
 
 
 @pytest.mark.asyncio
+async def test_mistakes_combine_attempts_and_hide_active_paper(student, monkeypatch):
+    grader = AsyncMock(return_value=({}, 'test', ''))
+    monkeypatch.setattr(router, '_ai_grade_assessment', grader)
+    wrong = router.AssessmentSubmit(answers=[{'question_id': 'q', 'answer': '3'}])
+    paper = router.start_initial_assessment(student)
+    await router.submit_question_assessment(paper['id'], wrong, student)
+    item, = router.student_mistakes(student)
+    assert (item['answer'], item['reference_answer'], item['resolved']) == ('3', '2', False)
+    with router.db.transaction() as conn:
+        conn.execute("""UPDATE student_knowledge_followups SET status='ready',question_ids_json='["q"]'""")
+        conn.execute("""INSERT INTO student_accounts(id,campus_id,auth_user_id,username,display_name,created_at,updated_at)
+            VALUES('other','c','other','other','other','','')""")
+    assert router.student_mistakes(SimpleNamespace(user_id='other')) == []
+    assert router.student_mistakes(student) == []
+    task, = router.student_followups(student)
+    await router.submit_student_followup(task['id'], wrong, student)
+    item, = router.student_mistakes(student)
+    assert item['mistakes'] == 2 and item['source'] == 'followup'
+    retake = router.start_student_paper('paper', student)
+    assert router.student_mistakes(student) == []
+    correct = router.AssessmentSubmit(answers=[{'question_id': 'q', 'answer': '2'}])
+    await router.submit_question_assessment(retake['id'], correct, student)
+    item, = router.student_mistakes(student)
+    assert item['resolved'] and item['answer'] == '3'
+
+
+@pytest.mark.asyncio
 async def test_daily_review_schedule_and_submission(student, monkeypatch):
     now = '2026-12-25T15:59:00+00:00'
     monkeypatch.setattr(router, 'utcnow', lambda: now)
@@ -139,6 +166,7 @@ async def test_unconfirmed_results_and_untested_points(student, monkeypatch, ver
     await router.submit_student_followup(task['id'], answers, student)
     result = router.student_followups(student)[0]['result']
     assert 'mastery_after' not in result and 'mastery_before' not in result
+    assert router.student_mistakes(student) == []
     unit = router.student_learning_overview(student)['units'][0]
     assert unit['plan']['pending_points'] == 1
     assert unit['plan']['focus_points'] == []

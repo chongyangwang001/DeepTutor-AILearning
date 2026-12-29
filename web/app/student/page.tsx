@@ -101,7 +101,10 @@ export default function StudentHomePage() {
       </section>}
 
       <section>
-        <h2 className="mb-3 text-lg font-bold">我想要…</h2>
+        <div className="mb-3 flex items-center justify-between">
+          <h2 className="text-lg font-bold">我想要…</h2>
+          <Link href="/student/mistakes" className="inline-flex min-h-11 items-center gap-2 text-sm font-medium text-indigo-700"><BookOpen size={17}/>我的错题本<ArrowRight size={15}/></Link>
+        </div>
         <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
           {entries.map(item => { const Icon = item.icon; return <Link key={item.href} href={item.href} className="flex flex-col items-center rounded-3xl bg-white p-5 text-center shadow-sm ring-1 ring-slate-200 transition hover:-translate-y-0.5 hover:shadow-md">
             <span className={cn("grid h-14 w-14 place-items-center rounded-2xl", item.color)}><Icon size={26}/></span>

@@ -498,6 +498,9 @@ export default function FollowupsPage() {
             </div>
           </section>
         )}
+        {completedTasks.some(task => task.result?.verdict === 'incorrect') && (
+          <Link href="/student/mistakes" className="mt-5 inline-flex min-h-11 items-center gap-1 text-sm font-medium text-[var(--primary)]">查看错题本<ChevronRight size={16} /></Link>
+        )}
         {selected && completedTasks.length > 0 && <PracticeContinuation key={selected} id={selected} />}
         {selected && <Link href="/student" className="mt-6 inline-flex items-center gap-2 text-sm font-medium text-[var(--primary)]">返回今日学习<ChevronRight size={16} /></Link>}
       </div>

@@ -228,6 +228,27 @@ export async function studentMicroLesson(id: string): Promise<MicroLesson> {
   return parse(await apiFetch(apiUrl(path), { method: 'POST' }))
 }
 
+export type StudentMistake = {
+  question_id: string
+  question_type: string
+  material: string
+  subject: string
+  point: string
+  stem: string
+  options: string[]
+  answer: string
+  reference_answer: string
+  explanation: string
+  completed_at: string
+  source: 'assessment' | 'followup'
+  mistakes: number
+  resolved: boolean
+}
+
+export async function studentMistakes(): Promise<StudentMistake[]> {
+  return parse(await fetch(apiUrl('/api/v1/commercial/student/mistakes'), { credentials: 'include', cache: 'no-store' }))
+}
+
 export async function studentFollowups() {
   return parse(await fetch(apiUrl('/api/v1/commercial/student/followups'), { credentials: 'include' }))
 }

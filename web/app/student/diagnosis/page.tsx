@@ -160,6 +160,7 @@ export default function DiagnosisPage() {
   const [assessmentId, setAssessmentId] = useState('')
   const [paperName, setPaperName] = useState('')
   const [answers, setAnswers] = useState<Record<string, string>>({})
+  const [adaptive, setAdaptive] = useState<{ step: number; limit: number; reason: string }>()
   const [currentIndex, setCurrentIndex] = useState(0)
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
@@ -176,11 +177,16 @@ export default function DiagnosisPage() {
   useEffect(() => {
     let active = true
     const paper = new URLSearchParams(window.location.search).get('paper')
-    const request = paper ? startStudentPaper(paper) : startInitialStudentAssessment()
+    const mode = new URLSearchParams(window.location.search).get('mode')
+    const request = paper ? startStudentPaper(paper, mode === 'adaptive') : startInitialStudentAssessment()
     request
       .then(value => {
         if (!active) return
         setAssessmentId(value.id)
+        if (value.type === 'adaptive') {
+          setAdaptive(value)
+          if (value.uploaded) setUploadedQuestionIds(new Set([value.questions[0].question_id]))
+        }
         setPaperName(value.paper_name || '')
         setQuestions((value.questions || []).sort((a: Question, b: Question) => a.order - b.order))
         try {
@@ -225,7 +231,9 @@ export default function DiagnosisPage() {
       ).length,
     [answers, paperUploaded, questions, uploadedQuestionIds]
   )
-  const progress = questions.length ? Math.round((completedCount / questions.length) * 100) : 0
+  const total = adaptive?.limit ?? questions.length
+  const completed = adaptive ? adaptive.step - 1 : completedCount
+  const progress = total ? Math.round((completed / total) * 100) : 0
 
   function setAnswer(question: Question, value: string) {
     setAnswers(previous => ({ ...previous, [question.question_id]: value }))
@@ -324,7 +332,7 @@ export default function DiagnosisPage() {
 
   async function submit() {
     if (completedCount !== questions.length || !assessmentId) {
-      setMessage('请完成整套试卷后再提交。不会做的题可以上传手写答案，系统会在判卷时重点分析。')
+      setMessage(adaptive ? '请先完成本题或上传解题过程。' : '请完成整套试卷后再提交。不会做的题可以上传手写答案，系统会在判卷时重点分析。')
       return
     }
     setBusy(true)
@@ -337,6 +345,16 @@ export default function DiagnosisPage() {
           answer: answers[question.question_id] || '',
         }))
       )
+      if (value.type === 'adaptive') {
+        setAdaptive(value)
+        setQuestions(value.questions)
+        setAnswers({})
+        setActiveEditor(null)
+        setUploadedQuestionIds(new Set())
+        document.querySelector('main')?.scrollTo({ top: 0 })
+        return
+      }
+      if (adaptive) setQuestions(value.questions)
       setResult(value)
       setMessage(value.message || '测评已完成')
       setDone(true)
@@ -392,7 +410,7 @@ export default function DiagnosisPage() {
             <ArrowLeft size={16} />
             返回试卷中心
           </Link>
-          {!done && questions.length > 0 && (
+          {!adaptive && !done && questions.length > 0 && (
             <button
               type="button"
               onClick={printPaper}
@@ -415,7 +433,7 @@ export default function DiagnosisPage() {
             </div>
             <div className="mt-6 grid gap-3 text-left sm:grid-cols-3">
               <div className="rounded-2xl bg-[var(--muted)] p-4">
-                <p className="text-xs text-[var(--muted-foreground)]">试卷得分</p>
+                <p className="text-xs text-[var(--muted-foreground)]">{result?.uncertain_points?.length ? '参考得分（有待确认项）' : '试卷得分'}</p>
                 <p className="mt-2 text-2xl font-semibold">
                   {result?.score ?? 0}
                   <span className="ml-1 text-sm font-normal">分</span>
@@ -430,6 +448,26 @@ export default function DiagnosisPage() {
                 <p className="mt-2 text-2xl font-semibold">{result?.followup_count ?? 0}</p>
               </div>
             </div>
+            {result?.point_results?.length > 0 && (
+              <section className="mt-6 text-left">
+                <h2 className="font-semibold">知识点掌握情况</h2>
+                <p className="mt-1 text-xs leading-5 text-[var(--muted-foreground)]">
+                  结合历次作答估算。要达到已掌握，需至少独立答对两道不同的题，其中一道为提高或综合题，且掌握度达到 85%。
+                </p>
+                <ul className="mt-2 divide-y divide-[var(--border)]">
+                  {result.point_results.map((point: { id: string; name: string; before?: number; status: string; mastery: number; independent_correct: number }) => (
+                    <li key={point.id} className="flex flex-wrap items-center justify-between gap-2 py-3 text-sm">
+                      <span>{point.name}</span>
+                      <span className="text-right">{point.status === '待确认' ? '待确认 · 需要单独验证' : <>
+                        {point.before != null && <>{point.before}% → </>}{point.mastery}% · {point.status}
+                        <small className="block text-[var(--muted-foreground)]">近期独立答对 {point.independent_correct} 道不同的题</small>
+                      </>}</span>
+                    </li>
+                  ))}
+                </ul>
+                <Link href="/student/knowledge" className="text-sm text-[var(--primary)]">查看知识地图和未测内容</Link>
+              </section>
+            )}
             {result?.summary && (
               <div className="mt-5 rounded-2xl border border-[var(--border)] p-4 text-left text-sm leading-6">
                 <div className="flex items-center gap-2 font-medium">
@@ -483,11 +521,11 @@ export default function DiagnosisPage() {
                             )}
                           >
                             {item.verdict === 'correct'
-                              ? '已掌握'
+                              ? '回答正确'
                               : item.verdict === 'uncertain'
                                 ? '需要确认'
                                 : '需要巩固'}{' '}
-                            · {item.score ?? 0} 分
+                            {item.verdict !== 'uncertain' && `· ${item.score ?? 0} 分`}
                           </span>
                         </div>
                         {item.feedback && (
@@ -556,17 +594,16 @@ export default function DiagnosisPage() {
                     {paperName || questions[0]?.material_name || '教材测评'}
                   </h1>
                   <p className="mt-2 max-w-2xl text-sm leading-6 text-[var(--muted-foreground)]">
-                    题目来自你当前年级和所选教材。请按自己的真实理解作答，系统会结合不同难度、解题过程和
-                    AI 判卷结果安排后续学习。
+                    {adaptive ? adaptive.reason : '题目来自你当前年级和所选教材。请按自己的真实理解作答，系统会结合不同难度、解题过程和判卷结果安排后续学习。'}
                   </p>
                 </div>
                 <div className="rounded-2xl bg-[var(--card)] px-4 py-3 text-right shadow-sm">
                   <p className="text-xs text-[var(--muted-foreground)]">完成进度</p>
                   <p className="mt-1 text-xl font-semibold">
-                    {completedCount}
+                    {completed}
                     <span className="text-sm font-normal text-[var(--muted-foreground)]">
                       {' '}
-                      / {questions.length} 题
+                      / {total} 题
                     </span>
                   </p>
                 </div>
@@ -578,7 +615,7 @@ export default function DiagnosisPage() {
                 />
               </div>
               <div className="mt-2 flex flex-wrap justify-between gap-2 text-xs text-[var(--muted-foreground)]">
-                <span>可以直接作答，也可以下载试卷手写后上传图片或 PDF</span>
+                <span>{adaptive ? '提交后将自动保存并选下一题，已交答案无法修改。' : '可以直接作答，也可以下载试卷手写后上传图片或 PDF'}</span>
                 <span>{progress}% 已完成</span>
               </div>
             </header>
@@ -588,11 +625,11 @@ export default function DiagnosisPage() {
               </p>
             )}
             {current ? (
-              <section className={surface + ' paper-question mt-6 overflow-hidden'}>
+              <section key={current.question_id} className={surface + ' paper-question mt-6 overflow-hidden'}>
                 <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border)] bg-[var(--card)] px-5 py-4">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="grid h-9 w-9 place-items-center rounded-xl bg-[var(--primary)]/10 text-sm font-semibold text-[var(--primary)]">
-                      {currentIndex + 1}
+                      {adaptive?.step ?? currentIndex + 1}
                     </span>
                     <span className="text-sm font-semibold">
                       {typeLabel[current.type] || current.type}
@@ -602,7 +639,7 @@ export default function DiagnosisPage() {
                     </span>
                   </div>
                   <span className="text-xs text-[var(--muted-foreground)]">
-                    {current.subject} · 第 {currentIndex + 1} / {questions.length} 题
+                    {current.subject} · 第 {adaptive?.step ?? currentIndex + 1} / {total} 题
                   </span>
                 </div>
                 <div className="p-5 sm:p-8">
@@ -695,14 +732,14 @@ export default function DiagnosisPage() {
                   )}
                 </div>
                 <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border)] bg-[var(--muted)]/40 px-5 py-4">
-                  <button
+                  {!adaptive && <button
                     onClick={() => setCurrentIndex(index => Math.max(0, index - 1))}
                     disabled={currentIndex === 0}
                     className="inline-flex h-10 items-center gap-1 rounded-xl border border-[var(--border)] bg-[var(--card)] px-4 text-sm disabled:opacity-40"
                   >
                     <ChevronLeft size={16} />
                     上一题
-                  </button>
+                  </button>}
                   <span className="text-xs text-[var(--muted-foreground)]">
                     {isComplete(current) ? '本题已作答' : '本题待作答'}
                   </span>
@@ -719,7 +756,7 @@ export default function DiagnosisPage() {
                   ) : (
                     <button
                       onClick={() => void submit()}
-                      disabled={busy}
+                      disabled={busy || Boolean(uploading)}
                       className="inline-flex h-10 items-center gap-2 rounded-xl bg-[var(--primary)] px-5 text-sm text-[var(--primary-foreground)] disabled:opacity-50"
                     >
                       {busy ? (
@@ -727,7 +764,7 @@ export default function DiagnosisPage() {
                       ) : (
                         <Send size={15} />
                       )}
-                      {busy ? 'AI 正在判卷...' : '提交整套试卷'}
+                      {busy ? '正在判卷…' : adaptive ? (adaptive.step === total ? '提交并查看报告' : '提交本题并继续') : '提交整套试卷'}
                     </button>
                   )}
                 </div>
@@ -738,7 +775,7 @@ export default function DiagnosisPage() {
                 <p className="mt-3 text-sm">当前还没有可用的测评题目，请联系校区管理员。</p>
               </section>
             )}
-            {questions.length > 0 && (
+            {!adaptive && questions.length > 0 && (
               <div className="print-hide mt-5 flex flex-wrap items-center justify-center gap-3">
                 <label className="inline-flex h-10 cursor-pointer items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--card)] px-4 text-sm hover:border-[var(--primary)] hover:text-[var(--primary)]">
                   <Upload size={15} />
@@ -764,7 +801,7 @@ export default function DiagnosisPage() {
                 </span>
               </div>
             )}
-            <div className="print-hide mt-5 flex flex-wrap items-center justify-center gap-2">
+            {!adaptive && <div className="print-hide mt-5 flex flex-wrap items-center justify-center gap-2">
               {questions.map((question, index) => (
                 <button
                   key={question.question_id}
@@ -782,10 +819,10 @@ export default function DiagnosisPage() {
                   {index + 1}
                 </button>
               ))}
-            </div>
+            </div>}
           </>
         )}
-        {!done && questions.length > 0 && (
+        {!adaptive && !done && questions.length > 0 && (
           <PrintablePaper
             paperName={paperName || questions[0]?.material_name || '教材测评'}
             questions={questions}

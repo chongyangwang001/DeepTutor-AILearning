@@ -147,6 +147,8 @@ CREATE TABLE IF NOT EXISTS student_learning_records (
  subject TEXT NOT NULL DEFAULT '', activity_type TEXT NOT NULL, knowledge_point_id TEXT NOT NULL DEFAULT '',
  score INTEGER NOT NULL DEFAULT 0, detail TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_learning_point_history
+ ON student_learning_records(student_id, material_id, knowledge_point_id);
 CREATE TABLE IF NOT EXISTS material_requests (
  id TEXT PRIMARY KEY, student_id TEXT NOT NULL REFERENCES student_accounts(id),
  name TEXT NOT NULL, subject TEXT NOT NULL DEFAULT '', grade TEXT NOT NULL DEFAULT '',

@@ -14,7 +14,9 @@ import {
   Sparkles, Upload,
 } from 'lucide-react'
 import MarkdownRenderer from '@/components/common/MarkdownRenderer'
-import { studentFollowups, submitStudentFollowup, uploadStudentFollowupAttachment } from '@/lib/commercial-api'
+import { startDailyTask, studentFollowups, submitStudentFollowup, uploadStudentFollowupAttachment, type MicroLesson } from '@/lib/commercial-api'
+import GuidedLesson from '@/features/commercial/GuidedLesson'
+import { PracticeContinuation } from '@/features/commercial/DailyPlan'
 import { cn, surface } from '@/features/commercial/components'
 
 type Question = {
@@ -28,11 +30,25 @@ type Question = {
 }
 type Followup = {
   id: string
+  material_id: string
+  knowledge_point_id: string
+  lesson?: string
   status: 'pending' | 'ready' | 'failed' | 'completed'
   knowledge_point_name: string
   material_name: string
   subject: string
   result?: {
+    micro_lesson?: MicroLesson
+    kind?: string
+    reason?: string
+    mastery_status?: string
+    explanation?: string
+    stem?: string
+    answer?: string
+    reference_answer?: string
+    mastery_before?: number
+    mastery_after?: number
+    next_step?: string
     error?: string
     score?: number
     feedback?: string
@@ -77,6 +93,7 @@ function optionsFor(question: Question) {
 
 export default function FollowupsPage() {
   const [tasks, setTasks] = useState<Followup[]>([])
+  const [selected, setSelected] = useState<string | null>(null)
   const [answers, setAnswers] = useState<Record<string, string>>({})
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
@@ -84,6 +101,7 @@ export default function FollowupsPage() {
   const [notice, setNotice] = useState('')
   const [attachments, setAttachments] = useState<Record<string, string>>({})
   const [uploading, setUploading] = useState<string>('')
+  const viewedLessons = useRef(new Set<string>())
   const editorRefs = useRef<Record<string, HTMLTextAreaElement | null>>({})
 
   const mathSymbols = ['+', '−', '×', '÷', '=', '≠', '≤', '≥', '√', 'π', '∠', '△', '°', '²', '³', '½', '\\frac{}{}', '\\sqrt{}', '^{}', '_{}', '|x|']
@@ -115,14 +133,16 @@ export default function FollowupsPage() {
   }
 
   useEffect(() => {
+    setSelected(new URLSearchParams(window.location.search).get('task'))
     let cancelled = false
+    let timer: number | undefined
     async function poll() {
       try {
         const value = await studentFollowups()
         if (!cancelled) {
           setTasks(value)
           if (value.some((item: Followup) => item.status === 'pending'))
-            window.setTimeout(poll, 5000)
+            timer = window.setTimeout(poll, 5000)
         }
       } catch {
         if (!cancelled) setNotice('追踪任务加载失败，请稍后刷新')
@@ -133,11 +153,24 @@ export default function FollowupsPage() {
     void poll()
     return () => {
       cancelled = true
+      window.clearTimeout(timer)
     }
   }, [])
 
-  const activeTasks = useMemo(() => tasks.filter(task => task.status !== 'completed'), [tasks])
-  const completedTasks = useMemo(() => tasks.filter(task => task.status === 'completed'), [tasks])
+  const visible = useMemo(() => selected ? tasks.filter(task => task.id === selected) : tasks, [tasks, selected])
+  const activeTasks = visible.filter(task => task.status !== 'completed')
+  const completedTasks = visible.filter(task => task.status === 'completed')
+
+  async function retry(task: Followup) {
+    setBusy(task.id)
+    try {
+      const { id } = await startDailyTask(task.material_id, task.knowledge_point_id)
+      window.location.assign(`/student/followups?task=${encodeURIComponent(id)}`)
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : '请刷新今日学习计划')
+      setBusy('')
+    }
+  }
 
   function setAnswer(id: string, value: string) {
     setAnswers(previous => ({ ...previous, [id]: value }))
@@ -157,8 +190,9 @@ export default function FollowupsPage() {
     setBusy(task.id)
     setNotice('')
     try {
-      await submitStudentFollowup(task.id, task.question.question_id, answer)
+      const result = await submitStudentFollowup(task.id, task.question.question_id, answer, viewedLessons.current.has(task.id))
       await load(true)
+      if (result.verdict === 'uncertain') setNotice(result.message)
       setAnswers(previous => {
         const next = { ...previous }
         delete next[task.id]
@@ -185,11 +219,11 @@ export default function FollowupsPage() {
     }
   }
 
-  function TaskCard({ task }: { task: Followup }) {
+  function renderTask(task: Followup) {
     const question = task.question
     const value = answers[task.id] || ''
     return (
-      <section className={surface + ' overflow-hidden'}>
+      <section key={task.id} className={surface + ' overflow-hidden'}>
         <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[var(--border)] bg-[var(--muted)]/40 px-5 py-4">
           <div className="min-w-0">
             <p className="text-xs text-[var(--primary)]">
@@ -197,12 +231,12 @@ export default function FollowupsPage() {
             </p>
             <h2 className="mt-1 text-lg font-semibold">{task.knowledge_point_name}</h2>
             <p className="mt-1 text-xs text-[var(--muted-foreground)]">
-              系统根据上次测评结果安排的深入验证
+              {task.result?.kind === 'review' ? '间隔复习' : task.result?.kind === 'coverage' ? '新知识点补测' : '专项练习'}
             </p>
           </div>
           <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-amber-500/10 px-3 py-1 text-xs text-amber-700">
             <CircleHelp size={14} />
-            需要确认
+            {task.status === 'ready' ? '待作答' : task.status === 'pending' ? '准备中' : '出题失败'}
           </span>
         </div>
         {task.status === 'pending' && (
@@ -217,16 +251,23 @@ export default function FollowupsPage() {
               {task.result?.error || '追踪题生成失败，请联系校区管理员。'}
             </span>
             <button
-              onClick={() => void load(true)}
+              disabled={busy === task.id}
+              onClick={() => void retry(task)}
               className="inline-flex h-9 items-center gap-2 rounded-lg border border-[var(--border)] px-3"
             >
               <RefreshCw size={14} />
-              刷新
+              重新出题
             </button>
           </div>
         )}
         {task.status === 'ready' && question && (
           <div className="p-5 sm:p-7">
+            {task.result?.reason && <p className="mb-3 text-sm text-[var(--muted-foreground)]">{task.result.reason}</p>}
+            <GuidedLesson id={task.id} cached={task.result?.micro_lesson} />
+            {task.lesson && <details className="mb-5 border-b border-[var(--border)] pb-4" onToggle={event => { if (event.currentTarget.open) viewedLessons.current.add(task.id) }}>
+              <summary className="cursor-pointer text-sm font-medium text-[var(--primary)]">知识点讲解（查看后本题计为辅助练习）</summary>
+              <div className="mt-3 text-sm leading-7"><MarkdownRenderer content={task.lesson} enableMath /></div>
+            </details>}
             <div className="mb-4 flex flex-wrap items-center gap-2 text-xs text-[var(--muted-foreground)]">
               <span className="rounded-full bg-[var(--primary)]/10 px-2.5 py-1 text-[var(--primary)]">
                 {typeLabel[question.type] || question.type}
@@ -299,7 +340,7 @@ export default function FollowupsPage() {
               </>
             )}
             <button
-              disabled={busy === task.id}
+              disabled={busy === task.id || uploading === task.id}
               onClick={() => void submit(task)}
               className="mt-6 inline-flex h-10 items-center gap-2 rounded-xl bg-[var(--primary)] px-5 text-sm text-[var(--primary-foreground)] disabled:opacity-50"
             >
@@ -364,14 +405,12 @@ export default function FollowupsPage() {
         )}
         {activeTasks.length ? (
           <div className="mt-6 grid gap-5">
-            {activeTasks.map(task => (
-              <TaskCard key={task.id} task={task} />
-            ))}
+            {activeTasks.map(renderTask)}
           </div>
-        ) : (
+        ) : (selected && completedTasks.length) || notice ? null : (
           <section className={surface + ' mt-8 p-8 text-center sm:p-12'}>
             <CheckCircle2 size={42} className="mx-auto text-emerald-600" />
-            <h2 className="mt-4 text-xl font-semibold">当前没有待完成的追踪题</h2>
+            <h2 className="mt-4 text-xl font-semibold">{selected ? '这项任务已更新，请返回首页查看' : '当前没有待完成的追踪题'}</h2>
             <p className="mt-2 text-sm leading-6 text-[var(--muted-foreground)]">
               系统会在新的测评或学习活动后，自动安排需要确认的知识点。
             </p>
@@ -386,7 +425,7 @@ export default function FollowupsPage() {
         )}
         {completedTasks.length > 0 && (
           <section className="mt-9">
-            <h2 className="text-lg font-semibold">最近完成</h2>
+            <h2 className="text-lg font-semibold">{selected ? '本次练习结果' : '最近完成'}</h2>
             <div className="mt-3 grid gap-3">
               {completedTasks.slice(0, 8).map(task => (
                 <div key={task.id} className={surface + ' p-4'}>
@@ -403,9 +442,35 @@ export default function FollowupsPage() {
                         task.result?.verdict === 'correct' ? 'text-emerald-600' : 'text-amber-700'
                       )}
                     >
-                      {task.result?.score ?? 0} 分
+                      {task.result?.verdict === 'uncertain' ? '待确认' : `${task.result?.score ?? 0} 分`}
                     </span>
                   </div>
+                  {task.result?.mastery_after != null && task.result.verdict !== 'uncertain' && (
+                    <p className="mt-3 flex items-center gap-2 text-sm">
+                      本次知识点掌握度
+                      {task.result.mastery_before != null && <>{task.result.mastery_before}% <ChevronRight size={14} aria-label="变为" /></>}
+                      <strong>{task.result.mastery_after}%</strong> {task.result.mastery_status}
+                    </p>
+                  )}
+                  {(task.result?.stem || task.result?.explanation || task.result?.reference_answer) && (
+                    <details open={!!selected} className="mt-4 border-t border-[var(--border)] pt-3 text-sm leading-7">
+                      <summary className="cursor-pointer font-medium">作答与解析</summary>
+                      {task.result.stem && <MarkdownRenderer content={task.result.stem} enableMath />}
+                      <div className="my-3 grid gap-3 break-words sm:grid-cols-2">
+                        {task.result.answer != null && <div className="min-w-0 rounded-lg bg-[var(--muted)] p-3">
+                          <b>我的答案</b>
+                          <p className="whitespace-pre-wrap">{task.result.answer.trim() || '已提交手写附件'}</p>
+                        </div>}
+                        {task.result.reference_answer && <div className="min-w-0 rounded-lg bg-emerald-500/10 p-3">
+                          <b>参考答案</b>
+                          <MarkdownRenderer content={task.result.reference_answer} enableMath />
+                        </div>}
+                      </div>
+                      {task.result.explanation && <><b>题目解析</b><MarkdownRenderer content={task.result.explanation} enableMath /></>}
+                    </details>
+                  )}
+                  {task.result?.micro_lesson && <div className="mt-4"><GuidedLesson id={task.id} cached={task.result.micro_lesson} completed /></div>}
+                  {task.result?.next_step && <p className="mt-3 text-sm">{task.result.next_step}</p>}
                   {task.result?.likely_reason && (
                     <p className="mt-3 rounded-lg bg-amber-500/10 p-3 text-sm leading-6">
                       <span className="font-medium">可能的解题思路（AI 推测）</span>
@@ -437,6 +502,8 @@ export default function FollowupsPage() {
             </div>
           </section>
         )}
+        {selected && completedTasks.length > 0 && <PracticeContinuation key={selected} id={selected} />}
+        {selected && <Link href="/student" className="mt-6 inline-flex items-center gap-2 text-sm font-medium text-[var(--primary)]">返回今日学习<ChevronRight size={16} /></Link>}
       </div>
     </main>
   )

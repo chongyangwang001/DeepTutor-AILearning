@@ -15,6 +15,8 @@ const edgeText = (edge:StarEdge) => {
 const stateColor = (node:StarNode, mode:"student"|"admin") => {
   if (node.kind === "outline") return mode === "admin" ? "#f59e0b" : "#60a5fa";
   if (mode === "admin") return node.match_type === "new" ? "#a78bfa" : "#38bdf8";
+  if (node.state === "待确认") return "#fbbf24";
+  if (node.state === "未掌握") return "#fb7185";
   const mastery = Number(node.mastery || 0);
   if (mastery >= 85) return "#34d399";
   if (mastery >= 70) return "#38bdf8";

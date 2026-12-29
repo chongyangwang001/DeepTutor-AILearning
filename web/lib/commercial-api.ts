@@ -171,8 +171,8 @@ export async function studentLearningOverview() {
 export async function studentPapers() {
   return parse(await apiFetch(apiUrl('/api/v1/commercial/student/papers')))
 }
-export async function startStudentPaper(id: string) {
-  return parse(await apiFetch(apiUrl(`/api/v1/commercial/student/papers/${encodeURIComponent(id)}/start`), { method: 'POST' }))
+export async function startStudentPaper(id: string, adaptive = false) {
+  return parse(await apiFetch(apiUrl(`/api/v1/commercial/student/papers/${encodeURIComponent(id)}/${adaptive ? 'adaptive' : 'start'}`), { method: 'POST' }))
 }
 
 export async function startInitialStudentAssessment() {
@@ -190,14 +190,52 @@ export async function uploadStudentAssessmentAttachment(assessmentId: string, fi
   return parse(await fetch(apiUrl(`/api/v1/commercial/student/assessments/${encodeURIComponent(assessmentId)}/attachments`), { method: 'POST', credentials: 'include', body }))
 }
 
+export type DailyTask = {
+  material_id: string
+  knowledge_point_id: string
+  task_id: string | null
+  name: string
+  subject: string
+  material_name: string
+  kind: 'practice' | 'review' | 'coverage'
+  interval: number
+  status: 'pending' | 'failed' | 'ready' | 'due' | 'completed'
+}
+
+export type StudentPlan = { date: string; next_date: string | null; tasks: DailyTask[] }
+
+export async function studentDailyPlan(): Promise<StudentPlan> {
+  return parse(await fetch(apiUrl('/api/v1/commercial/student/daily-plan'), { credentials: 'include', cache: 'no-store' }))
+}
+
+export async function startDailyTask(materialId: string, pointId: string): Promise<{ id: string }> {
+  const path = `/api/v1/commercial/student/daily-plan/${encodeURIComponent(materialId)}/${encodeURIComponent(pointId)}/start`
+  return parse(await apiFetch(apiUrl(path), { method: 'POST', credentials: 'include' }))
+}
+
+export type MicroLesson = {
+  focus: string
+  steps: string[]
+  example: string
+  options: string[]
+  correct_index: number
+  hint: string
+  explanation: string
+}
+
+export async function studentMicroLesson(id: string): Promise<MicroLesson> {
+  const path = `/api/v1/commercial/student/followups/${encodeURIComponent(id)}/lesson`
+  return parse(await apiFetch(apiUrl(path), { method: 'POST' }))
+}
+
 export async function studentFollowups() {
   return parse(await fetch(apiUrl('/api/v1/commercial/student/followups'), { credentials: 'include' }))
 }
 
-export async function submitStudentFollowup(id: string, questionId: string, answer: string) {
+export async function submitStudentFollowup(id: string, questionId: string, answer: string, viewedLesson = false) {
   return parse(await fetch(apiUrl(`/api/v1/commercial/student/followups/${encodeURIComponent(id)}/submit`), {
     method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ answers: [{ question_id: questionId, answer }] }),
+    body: JSON.stringify({ viewed_lesson: viewedLesson, answers: [{ question_id: questionId, answer }] }),
   }))
 }
 

@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
-import mimetypes
 import re
 import logging
 from contextlib import closing
@@ -17,10 +16,13 @@ from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Header, HTT
 from pydantic import BaseModel, Field, field_validator
 
 from deeptutor.api.routers.auth import require_admin, require_auth
-from deeptutor.services.auth import TokenPayload, authenticate_stored_user, create_token, hash_password
+from deeptutor.services.auth import TokenPayload, authenticate_stored_user, create_token
 
 from .db import get_commercial_db, new_id, utcnow
 from .daily_plan import daily_plan
+from . import adaptive
+from .mastery import difficulty_weight as _question_weight, needs_confirmation as _needs_confirmation
+from .mastery import estimate, observation, stem_key
 from .micro_lesson import MicroLesson, lesson_messages
 from .learning import drop_orphan_draft_points, extract_document_outline, extract_document_text, process_material
 from .organization_campuses import build_organization_campus_router
@@ -97,7 +99,7 @@ async def _process_uploaded_material_file(
         with db.transaction() as conn:
             conn.execute("UPDATE learning_materials SET status='failed',graph_status='failed',graph_report=?,updated_at=? WHERE id=?", (json.dumps({'error': str(exc)}, ensure_ascii=False), utcnow(), material_id))
             conn.execute("UPDATE ai_content_jobs SET status='failed',error=?,updated_at=? WHERE material_id=? AND job_type='material_pipeline' AND status='running'", (str(exc)[:1000], utcnow(), material_id))
-from deeptutor.multi_user.identity import delete_avatar_file, delete_user, get_user, save_user, set_disabled
+from deeptutor.multi_user.identity import delete_avatar_file, delete_user, get_user, save_user
 from .security import create_session, decode_session, hash_password, verify_password
 from .service import BillingError, CommercialService
 from .native_runtime import ensure_student_workspace_chinese
@@ -402,6 +404,8 @@ async def _ai_grade_assessment(
     attachments: dict[str, list[dict[str, str]]] = {}
     if assessment_id:
         for item in db.query("SELECT question_id,filename,mime_type,stored_path FROM student_assessment_attachments WHERE assessment_id=? ORDER BY created_at", (assessment_id,)):
+            if item['question_id'] and item['question_id'] not in answers:
+                continue
             try:
                 raw = Path(item['stored_path']).read_bytes()
                 if len(raw) <= 12 * 1024 * 1024:
@@ -456,6 +460,7 @@ async def _ai_grade_assessment(
         '"correction_guidance":"温和、具体的分步纠正提示，不要羞辱学生",'
         '"guiding_question":"帮助学生自己发现问题的一句追问"}],'
         '"summary":"整体分析","uncertain_knowledge_points":["知识点ID"]}\n'
+        "综合题请按知识点分别给分。无法从作答判断的知识点将 confidence 设为 0，不要用整题错误推断全部知识点错误。\n"
         "score 和 knowledge_point_score 为 0-100 整数，confidence 为 0-1。\n"
         "错误思路分析只能作为假设：先引用学生答案中能支持该推测的表现，使用‘你可能是……’而不是断言学生这样想；如果手写内容看不清或证据不足，likely_reason 和 misconception 留空。纠正提示应指出可检查的步骤或概念，优先给提示和追问，不要直接给出整题答案。正确答案的这些字段全部留空。\n"
         "题目如果包含 Markdown、LaTeX（如 \\(x^2\\)）、HTML 表格或图片地址，请按原样理解；不要因为排版形式改变题意。\n"
@@ -518,6 +523,28 @@ async def _ai_grade_assessment(
     return {}, "规则判卷（AI 判卷暂时不可用）", "AI 判卷暂时不可用，客观题使用规则判分，主观题会安排追踪测评。"
 
 
+def _reuse_attempted_question(conn, followup_id, student_id, material_id, point_id):
+    # Only reuse a single-skill question from this student's completed papers.
+    question = conn.execute("""SELECT q.id FROM material_questions q
+        JOIN material_question_sets qs ON qs.id=q.set_id
+        JOIN student_assessment_questions aq ON aq.question_id=q.id
+        JOIN student_assessments a ON a.id=aq.assessment_id
+        WHERE q.material_id=? AND q.knowledge_point_id=? AND qs.status='published'
+          AND a.student_id=? AND a.status='completed' AND aq.answered_at<>'' AND q.answer<>''
+          AND NOT EXISTS (SELECT 1 FROM material_question_knowledge_points l
+              WHERE l.question_id=q.id AND l.knowledge_point_id<>q.knowledge_point_id)
+        ORDER BY (SELECT MAX(f.completed_at) FROM student_knowledge_followups f WHERE f.student_id=?
+            AND f.status='completed' AND json_extract(f.question_ids_json,'$[0]')=q.id),
+            qs.version DESC,q.order_index LIMIT 1""", (material_id, point_id, student_id, student_id)).fetchone()
+    if not question:
+        return False
+    conn.execute("""UPDATE student_knowledge_followups SET status='ready',question_ids_json=?,
+        result_json=json_patch(result_json,?) WHERE id=? AND status='pending'""",
+        (json.dumps([question['id']]), json.dumps({'error': None, 'reused': True,
+         'reason': '暂时没有新题，先复习做过的题。重复答对同一道题不能单独证明已掌握。'}, ensure_ascii=False), followup_id))
+    return True
+
+
 async def _run_followup_generation(
     followup_id: str,
     student_id: str,
@@ -525,7 +552,12 @@ async def _run_followup_generation(
     assessment_id: str,
     knowledge_point_id: str,
 ) -> None:
-    """Generate one automatic verification question for an uncertain point."""
+    """Generate a fresh single-skill question, with a previously attempted fallback."""
+    task = db.one("""SELECT result_json FROM student_knowledge_followups
+        WHERE id=? AND student_id=? AND material_id=? AND assessment_id=? AND knowledge_point_id=? AND status='pending'""",
+        (followup_id, student_id, material_id, assessment_id, knowledge_point_id))
+    if not task:
+        return
     try:
         material = db.one("SELECT * FROM learning_materials WHERE id=?", (material_id,))
         point = db.one("SELECT * FROM knowledge_points WHERE id=?", (knowledge_point_id,))
@@ -536,17 +568,31 @@ async def _run_followup_generation(
         candidates = _question_model_candidates(str(preferred or ""))
         if not candidates:
             raise ValueError("没有可用的追踪测评模型")
+        detail = json.loads(task['result_json'])
+        basic = detail.get('kind') == 'coverage' or bool(detail.get('source_followup_id'))
+        previous = db.query("""SELECT q.stem FROM material_questions q WHERE q.material_id=?
+            AND (q.knowledge_point_id=? OR EXISTS (SELECT 1 FROM material_question_knowledge_points l
+                 WHERE l.question_id=q.id AND l.knowledge_point_id=?))
+            AND (EXISTS (SELECT 1 FROM student_assessment_questions aq JOIN student_assessments a
+                 ON a.id=aq.assessment_id WHERE aq.question_id=q.id AND a.student_id=? AND a.status='completed')
+              OR EXISTS (SELECT 1 FROM student_knowledge_followups f WHERE f.student_id=?
+                 AND f.status='completed' AND json_extract(f.question_ids_json,'$[0]')=q.id))
+            ORDER BY q.rowid DESC""", (material_id, knowledge_point_id, knowledge_point_id, student_id, student_id))
+        seen = {stem_key(q['stem']) for q in previous}
+        examples = [q['stem'][:250] for q in previous[:6]]
+        goal = '用单选题检查基础理解' if basic else '换一个情境，用简答题检查能否独立迁移'
         template = QuizTemplate(
             question_id=f"followup_{followup_id}",
-            topic=f"[knowledge_point_id={knowledge_point_id}] {point['name']}\n知识点说明：{point['description'] or point['name']}\n请通过一道新的迁移题确认学生是否真正掌握。",
-            question_type="short_answer",
-            difficulty="medium",
+            topic=f"[knowledge_point_id={knowledge_point_id}] {point['name']}\n知识点说明：{point['description'] or point['name']}\n{goal}。",
+            question_type="choice" if basic else "short_answer",
+            difficulty="easy" if basic else "medium",
             source="commercial_followup",
         )
         context_text = (
             f"请为《{material['name']}》（{material['grade']}，{material['subject']}，{material['term']}）"
             f"针对知识点“{point['name']}”生成一道新的追踪诊断题。不要重复原题，"
-            "要考查理解或简单迁移，题目、参考答案、解析要适合学生直接作答。"
+            f"只考查这一个知识点，{goal}。题目、参考答案、解析要适合学生直接作答。"
+            f"避免重复以下旧题：{json.dumps(examples, ensure_ascii=False)}"
         )
         rows: list[tuple[str, str, str, list[str], str, str, str]] = []
         for candidate in candidates:
@@ -573,7 +619,8 @@ async def _run_followup_generation(
                     templates_override=[template],
                     stream=StreamBus(),
                 )
-                rows = _commercial_questions_from_pipeline(result, [template])
+                rows = [row for row in _commercial_questions_from_pipeline(result, [template])
+                        if row[0] == knowledge_point_id and stem_key(row[2]) not in seen]
                 if rows:
                     break
             except Exception as exc:
@@ -587,9 +634,12 @@ async def _run_followup_generation(
         now = utcnow()
         set_id = new_id("question_set")
         question_id = new_id("question")
-        version_row = db.one("SELECT COALESCE(MAX(version),0) value FROM material_question_sets WHERE material_id=?", (material_id,))
-        version = int(version_row["value"] or 0) + 1
         with db.transaction() as conn:
+            if not conn.execute("SELECT 1 FROM student_knowledge_followups WHERE id=? AND status='pending'",
+                                (followup_id,)).fetchone():
+                return
+            version = conn.execute("SELECT COALESCE(MAX(version),0)+1 FROM material_question_sets WHERE material_id=?",
+                                   (material_id,)).fetchone()[0]
             conn.execute("INSERT INTO material_question_sets VALUES (?,?,?,?,?,?,?,?,?,?,?)", (set_id, material_id, f"{material['name']}知识点追踪题", version, "published", 1, "system_followup", "", "", now, now))
             conn.execute("INSERT INTO material_questions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (question_id, set_id, material_id, point_id, qtype, stem, json.dumps(options, ensure_ascii=False), answer, explanation, difficulty, 0, "published", now, now))
             conn.execute("INSERT OR IGNORE INTO material_question_knowledge_points (question_id,knowledge_point_id,role,weight) VALUES (?,?,?,?)", (question_id, point_id, "primary", 1.0))
@@ -600,6 +650,8 @@ async def _run_followup_generation(
     except Exception as exc:
         logger.warning("Follow-up generation failed for %s: %s", followup_id, exc)
         with db.transaction() as conn:
+            if _reuse_attempted_question(conn, followup_id, student_id, material_id, knowledge_point_id):
+                return
             conn.execute(
                 "UPDATE student_knowledge_followups SET status='failed',result_json=json_patch(result_json,?) WHERE id=? AND status='pending'",
                 (json.dumps({"error": "系统暂时无法生成追踪题，请稍后重试"}, ensure_ascii=False), followup_id),
@@ -708,15 +760,6 @@ def _question_type(value: Any) -> str:
     return aliases.get(raw, aliases.get(raw.lower(), raw.lower()))
 
 
-def _question_weight(difficulty: Any) -> int:
-    value = str(difficulty or "基础").lower()
-    if any(token in value for token in ("难", "综合", "挑战", "hard", "advanced")):
-        return 3
-    if any(token in value for token in ("中", "提高", "应用", "medium")):
-        return 2
-    return 1
-
-
 def _normalized_answer(value: Any) -> str:
     return re.sub(r"\s+", "", str(value or "")).strip().lower()
 
@@ -737,7 +780,7 @@ def _answer_correct(question_type: str, expected: Any, actual: Any) -> bool:
             return set(found) or {item for item in re.split(r"[,，、/+ ]+", value) if item}
         return labels(actual_text) == labels(expected_text)
     if qtype in {"填空", "简答"}:
-        return any(item == actual_text or (len(item) >= 4 and item in actual_text) for item in alternatives)
+        return actual_text in alternatives
     return any(actual_text == item or actual_text.startswith(item + ("." if not item.endswith((".", "、", ")")) else "")) for item in alternatives)
 
 
@@ -931,6 +974,7 @@ class AssessmentAnswer(BaseModel):
     answer: str = Field(default="", max_length=2000)
 
 class AssessmentSubmit(BaseModel):
+    viewed_lesson: bool = False
     answers: list[AssessmentAnswer] = Field(default_factory=list)
 
 
@@ -2389,7 +2433,7 @@ def _student_learning_context(session: TokenPayload) -> dict[str, Any]:
 
 
 def _completed_initial_material_ids(student_id: str) -> set[str]:
-    rows = db.query("SELECT material_ids FROM student_assessments WHERE student_id=? AND type='initial' AND status='completed'", (student_id,))
+    rows = db.query("SELECT material_ids FROM student_assessments WHERE student_id=? AND type IN ('initial','adaptive') AND status='completed'", (student_id,))
     material_ids: set[str] = set()
     for row in rows:
         try:
@@ -2406,19 +2450,26 @@ def _pending_materials(student_id: str, materials: list[Any]) -> list[Any]:
     return [material for material in materials if material['id'] not in completed]
 
 
-def _prerequisite_points(material_id: str, point_id: str) -> list[dict[str, Any]]:
-    """Return published prerequisite nodes in the same textbook scope.
+def _next_prerequisite(conn, student_id, material_id, point_id, visited):
+    """Check at most four distinct skills, starting with known weaknesses."""
+    if len(visited) >= 4:
+        return None
+    return conn.execute("""
+        SELECT kp.id,kp.name FROM knowledge_relations r
+        JOIN knowledge_points kp ON kp.id=r.from_point_id
+        JOIN material_knowledge_points mk ON mk.knowledge_point_id=kp.id AND mk.material_id=?
+        JOIN student_knowledge_mastery sm ON sm.knowledge_point_id=kp.id
+            AND sm.material_id=mk.material_id AND sm.student_id=?
+        WHERE r.to_point_id=? AND r.status='published' AND kp.status='published'
+          AND r.relation_type IN ('prerequisite','progression') AND sm.status<>'已掌握'
+          AND kp.id NOT IN (SELECT value FROM json_each(?))
+          AND NOT EXISTS (SELECT 1 FROM student_knowledge_followups f WHERE f.student_id=sm.student_id
+            AND f.material_id=mk.material_id AND f.knowledge_point_id=kp.id
+            AND f.status IN ('pending','ready','failed'))
+        ORDER BY CASE sm.status WHEN '未掌握' THEN 0 WHEN '基本掌握' THEN 2 ELSE 1 END,
+            r.confidence DESC,sm.mastery,kp.id LIMIT 1
+    """, (material_id, student_id, point_id, json.dumps(visited))).fetchone()
 
-    The graph stores prerequisite edges from the prerequisite node to the
-    current node. Keeping this lookup local lets the system investigate a
-    likely foundation gap without asking the student to choose a topic.
-    """
-    return db.query("""SELECT DISTINCT kp.id,kp.name,kp.description,r.relation_type,r.confidence
-        FROM knowledge_relations r JOIN knowledge_points kp ON kp.id=r.from_point_id
-        WHERE r.to_point_id=? AND r.status='published'
-          AND r.relation_type IN ('prerequisite','progression')
-          AND r.from_point_id IN (SELECT knowledge_point_id FROM material_knowledge_points WHERE material_id=?)
-        ORDER BY r.confidence DESC,kp.name LIMIT 3""", (point_id, material_id))
 
 def _ensure_progress_rows(student_id: str, materials: list[Any]) -> None:
     now = utcnow()
@@ -2434,12 +2485,27 @@ def _ensure_progress_rows(student_id: str, materials: list[Any]) -> None:
                 conn.execute("""INSERT OR IGNORE INTO student_knowledge_mastery
                     (id,student_id,material_id,knowledge_point_id,updated_at) VALUES (?,?,?,?,?)""", (new_id('mastery'), student_id, material['id'], point['knowledge_point_id'], now))
 
-def _mastery_status(mastery: int) -> str:
-    return '未掌握' if mastery < 60 else ('基本掌握' if mastery < 100 else '已掌握')
-
-
-def _needs_confirmation(verdict: str, confidence: float) -> bool:
-    return verdict == 'uncertain' or confidence < 0.65
+def _record_point(conn, student_id, material_id, point_id, scores, activity, now, detail):
+    row = conn.execute("""SELECT sm.*,m.subject,kp.name FROM student_knowledge_mastery sm
+        JOIN learning_materials m ON m.id=sm.material_id JOIN knowledge_points kp ON kp.id=sm.knowledge_point_id
+        JOIN material_knowledge_points mk ON mk.material_id=m.id AND mk.knowledge_point_id=kp.id
+        WHERE sm.student_id=? AND sm.material_id=? AND sm.knowledge_point_id=? AND kp.status='published' """,
+        (student_id, material_id, point_id)).fetchone()
+    if not row:
+        raise HTTPException(409, '教材知识点已更新，请刷新学习计划')
+    mastery, status, evidence = estimate(conn, row, scores)
+    correct = sum(s['verdict'] == 'correct' for s in scores)
+    conn.execute("""UPDATE student_knowledge_mastery SET mastery=?,attempts=attempts+?,
+        correct_attempts=correct_attempts+?,status=?,last_tested_at=?,updated_at=? WHERE id=?""",
+        (mastery, len(scores), correct, status, now, now, row['id']))
+    detail.update(scores=scores, total=len(scores), evidence=evidence, status=status)
+    conn.execute('INSERT INTO student_learning_records VALUES (?,?,?,?,?,?,?,?,?)',
+                 (new_id('learning_record'), student_id, material_id, row['subject'] or '综合学习',
+                  activity, point_id, mastery, json.dumps(detail, ensure_ascii=False), now))
+    return {'id': point_id, 'name': row['name'], 'status': status, 'mastery': mastery,
+            'before': row['mastery'] if row['status'] not in ('待确认', '未测评') else None,
+            'independent_correct': evidence.get('independent_correct', 0),
+            'verified': evidence.get('verified', False)}
 
 
 def _learning_summary(points):
@@ -2453,7 +2519,8 @@ def _learning_summary(points):
         'focus_points': [p['name'] for p in weak[:8]],
         'focus_point_ids': [p['id'] for p in weak[:8]],
         'total_points': len(points), 'tested_points': len(tested), 'pending_points': pending,
-        'confirmed_points': len(confirmed), 'completed_points': len(confirmed) - len(weak),
+        'confirmed_points': len(confirmed), 'completed_points': sum(p['status'] == '已掌握' for p in confirmed),
+        'untested_points': len(points) - len(tested),
     }
     return average, plan
 
@@ -2581,21 +2648,7 @@ async def start_daily_task(material_id: str, point_id: str, session: TokenPayloa
             conn.execute("""INSERT INTO student_knowledge_followups
                 (id,student_id,material_id,knowledge_point_id,assessment_id,result_json,created_at)
                 VALUES (?,?,?,?,?,?,?)""", (task_id, student_id, material_id, point_id, assessment_id, json.dumps(detail), now))
-        # Keep unseen exam questions out of the practice queue.
-        question = conn.execute("""SELECT q.id FROM material_questions q
-            JOIN material_question_sets qs ON qs.id=q.set_id
-            WHERE q.material_id=? AND q.knowledge_point_id=? AND qs.status='published'
-            AND qs.generated_by NOT IN ('system','system_followup') AND q.answer<>''
-            AND EXISTS(SELECT 1 FROM student_assessment_questions aq JOIN student_assessments a
-                ON a.id=aq.assessment_id WHERE aq.question_id=q.id AND a.student_id=? AND a.status='completed')
-            ORDER BY (SELECT MAX(f.completed_at) FROM student_knowledge_followups f WHERE f.student_id=?
-                AND f.status='completed' AND json_extract(f.question_ids_json,'$[0]')=q.id),
-                qs.version DESC,q.order_index LIMIT 1""", (material_id, point_id, student_id, student_id)).fetchone()
-        if question:
-            conn.execute("""UPDATE student_knowledge_followups SET status='ready',question_ids_json=?,
-                result_json=json_remove(result_json,'$.error') WHERE id=?""", (json.dumps([question['id']]), task_id))
-    if not question:
-        _spawn(_run_followup_generation(task_id, student_id, material_id, assessment_id, point_id))
+    _spawn(_run_followup_generation(task_id, student_id, material_id, assessment_id, point_id))
     return {'id': task_id}
 
 def _eligible_paper_context(session: TokenPayload):
@@ -2619,9 +2672,13 @@ def student_papers(session: TokenPayload = Depends(require_student_auth)):
             assessment = db.one("""SELECT a.id,a.status,a.score,a.completed_at FROM student_assessments a
                 JOIN student_assessment_questions aq ON aq.assessment_id=a.id
                 JOIN material_questions q ON q.id=aq.question_id
-                WHERE a.student_id=? AND q.set_id=?
+                WHERE a.student_id=? AND a.type<>'adaptive' AND q.set_id=?
                 ORDER BY CASE WHEN a.status='in_progress' THEN 0 ELSE 1 END,a.created_at DESC LIMIT 1""", (student_id,row['id']))
             row.update(material_id=material['id'],material_name=material['name'],subject=material['subject'],grade=material['grade'],term=material['term'],learning_stage=material.get('learning_stage','unknown'),initial_required=material['id'] not in completed,assessment=assessment)
+            row['adaptive_active'] = bool(db.one("""SELECT id FROM student_assessments
+                WHERE student_id=? AND type='adaptive' AND status='in_progress'
+                AND json_extract(answers_json,'$.set_id')=?""", (student_id, row['id'])))
+            row['adaptive_limit'] = min(adaptive.MAX_ITEMS, row['question_count'])
             papers.append(row)
     return papers
 
@@ -2640,7 +2697,7 @@ def _start_student_paper(context: dict, set_id: str):
         existing = conn.execute("""SELECT a.id,a.type FROM student_assessments a
             JOIN student_assessment_questions aq ON aq.assessment_id=a.id
             JOIN material_questions q ON q.id=aq.question_id
-            WHERE a.student_id=? AND a.status='in_progress' AND q.set_id=? LIMIT 1""", (student_id,set_id)).fetchone()
+            WHERE a.student_id=? AND a.type<>'adaptive' AND a.status='in_progress' AND q.set_id=? LIMIT 1""", (student_id,set_id)).fetchone()
         if existing:
             assessment_id, kind = existing['id'], existing['type']
             questions = conn.execute("SELECT q.* FROM material_questions q JOIN student_assessment_questions aq ON aq.question_id=q.id WHERE aq.assessment_id=? ORDER BY q.order_index", (assessment_id,)).fetchall()
@@ -2660,6 +2717,20 @@ def _start_student_paper(context: dict, set_id: str):
             links = [{'knowledge_point_id': q['knowledge_point_id'], 'name': db.one("SELECT name FROM knowledge_points WHERE id=?", (q['knowledge_point_id'],))['name']}]
         output_questions.append({'question_id':q['id'],'knowledge_point_id':q['knowledge_point_id'],'knowledge_point_ids':[str(item['knowledge_point_id']) for item in links],'knowledge_points':[dict(item) for item in links],'subject':material['subject'] or '综合学习','material_name':material['name'],'type':q['question_type'],'difficulty':q['difficulty'],'stem':q['stem'],'options':json.loads(q['options_json'] or '[]'),'order':q['order_index']})
     return {'id':assessment_id,'type':kind,'paper_name':paper['name'],'material_ids':[material['id']],'material_name':material['name'],'questions':output_questions}
+
+
+@router.post('/student/papers/{set_id}/adaptive')
+def start_adaptive_paper(set_id: str, session: TokenPayload = Depends(require_student_auth)):
+    context = _eligible_paper_context(session)
+    paper = db.one("""SELECT material_id FROM material_question_sets WHERE id=? AND status='published'
+        AND generated_by NOT IN ('system','system_followup')""", (set_id,))
+    material = next((m for m in context['materials'] if paper and m['id'] == paper['material_id']), None)
+    if not material:
+        raise HTTPException(404, '试卷尚未发布或不属于你的当前教材')
+    student_id = context['student']['id']
+    _ensure_progress_rows(student_id, [material])
+    with db.transaction() as conn:
+        return adaptive.start(conn, student_id, material, set_id, utcnow())
 
 
 @router.post('/student/papers/{set_id}/start')
@@ -2697,9 +2768,11 @@ async def upload_student_assessment_attachment(
     assessment. It is never exposed as a public static URL.
     """
     student = db.one("SELECT id FROM student_accounts WHERE auth_user_id=? AND status='active'", (session.user_id,))
-    assessment = db.one("SELECT id FROM student_assessments WHERE id=? AND student_id=? AND status='in_progress'", (assessment_id, student['id'] if student else ''))
+    assessment = db.one("SELECT id,type,answers_json FROM student_assessments WHERE id=? AND student_id=? AND status='in_progress'", (assessment_id, student['id'] if student else ''))
     if not assessment:
         raise HTTPException(404, '测评不存在或已经提交')
+    if assessment['type'] == 'adaptive' and question_id != json.loads(assessment['answers_json'])['current']:
+        raise HTTPException(409, '请只上传当前题目的解题过程')
     if question_id and not db.one("""SELECT 1 FROM student_assessment_questions WHERE assessment_id=? AND question_id=?""", (assessment_id, question_id)):
         raise HTTPException(400, '上传题目不属于当前试卷')
     content_type = str(file.content_type or '').lower()
@@ -2721,7 +2794,7 @@ async def upload_student_assessment_attachment(
     try:
         stored.write_bytes(data)
     except OSError as exc:
-        logger.exception("教材文件保存失败: %s", filename)
+        logger.exception("测评附件保存失败: %s", file.filename)
         raise HTTPException(500, f"教材文件保存失败：{str(exc)[:240]}") from exc
     attachment_id = new_id('assessment_attachment')
     with db.transaction() as conn:
@@ -2772,6 +2845,8 @@ def submit_assessment(assessment_id: str, body: AssessmentSubmit, session: Token
     context = _student_learning_context(session); student = context['student']
     assessment = db.one("SELECT * FROM student_assessments WHERE id=? AND student_id=? AND status='in_progress'", (assessment_id, student['id']))
     if not assessment: raise HTTPException(404, "测评不存在或已提交")
+    if assessment['type'] == 'adaptive':
+        raise HTTPException(409, '请逐题提交自适应测评')
     levels = {'unknown': 0, 'familiar': 60, 'mastered': 100}; now = utcnow(); answers = [answer.model_dump() for answer in body.answers]
     try:
         assessment_material_ids = [str(value) for value in json.loads(assessment['material_ids'] or '[]')]
@@ -2813,13 +2888,22 @@ def submit_assessment(assessment_id: str, body: AssessmentSubmit, session: Token
 
 @router.post("/student/assessments/{assessment_id}/submit")
 async def submit_question_assessment(assessment_id: str, body: AssessmentSubmit, session: TokenPayload = Depends(require_student_auth)):
-    context = _student_learning_context(session)
+    context = _eligible_paper_context(session)
     student = context['student']
     assessment = db.one("SELECT * FROM student_assessments WHERE id=? AND student_id=? AND status='in_progress'", (assessment_id, student['id']))
     if not assessment:
         raise HTTPException(404, "测评不存在或已提交")
-    questions = db.query("""SELECT saq.question_id,q.material_id,q.knowledge_point_id,q.answer,q.question_type,q.difficulty,q.stem,q.options_json
-        FROM student_assessment_questions saq JOIN material_questions q ON q.id=saq.question_id WHERE saq.assessment_id=?""", (assessment_id,))
+    material_id = json.loads(assessment['material_ids'])[0]
+    material = next((m for m in context['materials'] if m['id'] == material_id), None)
+    if not material:
+        raise HTTPException(409, '请重新选择当前年级的教材')
+    adaptive_mode = assessment['type'] == 'adaptive'
+    state = json.loads(assessment['answers_json']) if adaptive_mode else {}
+    questions = db.query("""SELECT saq.question_id,q.id,q.material_id,q.knowledge_point_id,q.answer,q.question_type,q.difficulty,q.stem,q.options_json
+        FROM student_assessment_questions saq JOIN material_questions q ON q.id=saq.question_id
+        JOIN material_question_sets qs ON qs.id=q.set_id
+        WHERE saq.assessment_id=? AND q.material_id=? AND qs.status='published' ORDER BY saq.rowid""",
+        (assessment_id, material_id))
     by_id = {str(row['question_id']): row for row in questions}
     question_point_links: dict[str, list[dict[str, Any]]] = {}
     for question in questions:
@@ -2827,11 +2911,19 @@ async def submit_question_assessment(assessment_id: str, body: AssessmentSubmit,
             FROM material_question_knowledge_points qkp JOIN knowledge_points kp ON kp.id=qkp.knowledge_point_id
             WHERE qkp.question_id=? ORDER BY qkp.weight DESC,kp.name""", (question['question_id'],))
         question_point_links[str(question['question_id'])] = links or [{"knowledge_point_id": question["knowledge_point_id"], "name": "", "weight": 1.0}]
-    if len(body.answers) != int(assessment['total']) or set(by_id) != {str(answer.question_id) for answer in body.answers}:
+    if adaptive_mode:
+        if [a.question_id for a in body.answers] != [state['current']] or state['current'] not in by_id:
+            raise HTTPException(409, '题目已更新，请刷新后继续作答')
+        if not body.answers[0].answer.strip() and not db.one(
+            'SELECT 1 FROM student_assessment_attachments WHERE assessment_id=? AND question_id=?',
+            (assessment_id, state['current']),
+        ):
+            raise HTTPException(400, '请作答或上传本题解题过程')
+    elif not by_id or len(body.answers) != int(assessment['total']) or set(by_id) != {str(answer.question_id) for answer in body.answers}:
         raise HTTPException(400, "请完成全部题目后再提交")
     answer_map = {str(answer.question_id): str(answer.answer or "") for answer in body.answers}
     ai_grades, grading_source, grading_summary = await _ai_grade_assessment(
-        db.one("SELECT * FROM learning_materials WHERE id=?", (str(json.loads(assessment['material_ids'])[0]),)) or {},
+        material,
         [
             {
                 **dict(question),
@@ -2840,26 +2932,29 @@ async def submit_question_assessment(assessment_id: str, body: AssessmentSubmit,
                 "knowledge_point_ids": [str(item["knowledge_point_id"]) for item in question_point_links[str(question["question_id"])]],
                 "knowledge_points": question_point_links[str(question["question_id"])],
             }
-            for question in questions
+            for question in questions if question["question_id"] in answer_map
         ],
         answer_map,
         str(assessment.get('learning_stage') or 'unknown'),
         assessment_id,
     )
-    now = utcnow(); results: dict[str, list[tuple[int, int, str, str, float, str]]] = {}; material_by_point: dict[str, str] = {}
+    now = utcnow()
+    results: dict[str, list[dict]] = {}
+    history = state.get('history', [])
     answer_results: list[dict[str, Any]] = []
     with db.transaction() as conn:
-        if not conn.execute("SELECT 1 FROM student_assessments WHERE id=? AND status='in_progress'", (assessment_id,)).fetchone():
+        if not conn.execute("""SELECT 1 FROM student_assessments WHERE id=? AND status='in_progress'
+                AND answers_json=?""", (assessment_id, assessment['answers_json'])).fetchone():
             raise HTTPException(409, '试卷已提交，请刷新学习计划')
         for answer in body.answers:
             question = by_id[answer.question_id]
             fallback_correct = _answer_correct(str(question['question_type']), question['answer'], answer.answer)
             grade = ai_grades.get(str(answer.question_id), {})
             verdict = str(grade.get("verdict") or ("correct" if fallback_correct else "incorrect"))
-            confidence = float(grade.get("confidence", 1.0 if str(question['question_type']) in {"choice", "判断", "填空"} else 0.35))
+            confidence = float(grade.get("confidence", 1.0 if _question_type(question['question_type']) in {"choice", "multiple_choice", "判断", "填空"} else 0.35))
             grade_score = int(grade.get("score", 100 if fallback_correct else 0))
             point_score = int(grade.get("knowledge_point_score", grade_score))
-            if not grade and str(question['question_type']) in {"简答", "written", "short_answer"}:
+            if not grade and (not answer.answer.strip() or _question_type(question["question_type"]) in {"简答", "written"}):
                 verdict, confidence, grade_score, point_score = "uncertain", 0.35, 50, 50
             if _needs_confirmation(verdict, confidence):
                 verdict = 'uncertain'
@@ -2869,17 +2964,25 @@ async def submit_question_assessment(assessment_id: str, body: AssessmentSubmit,
                 if isinstance(item, dict) and item.get("knowledge_point_id"):
                     try:
                         point_scores[str(item["knowledge_point_id"])] = (
-                            max(0, min(100, int(item.get("score", point_score)))),
-                            max(0.0, min(1.0, float(item.get("confidence", confidence)))),
+                            max(0, min(100, int(item["score"]))),
+                            max(0.0, min(confidence, float(item.get("confidence", confidence)))),
                         )
-                    except (TypeError, ValueError):
+                    except (KeyError, TypeError, ValueError, OverflowError):
                         continue
             linked_points = question_point_links.get(str(answer.question_id)) or [{"knowledge_point_id": question["knowledge_point_id"], "weight": 1.0}]
+            observations = {}
             for linked in linked_points:
                 point_id = str(linked["knowledge_point_id"])
                 linked_score, linked_confidence = point_scores.get(point_id, (point_score, confidence))
-                results.setdefault(point_id, []).append((linked_score, _question_weight(question['difficulty']), str(question['question_type']), verdict, linked_confidence, str(grade.get("feedback") or "")))
-                material_by_point[point_id] = str(question['material_id'])
+                shared = len(linked_points) > 1 and point_id not in point_scores
+                if _needs_confirmation(verdict, linked_confidence) or (shared and verdict != 'correct'):
+                    point_verdict = 'uncertain'
+                elif len(linked_points) > 1 and not shared:
+                    point_verdict = 'correct' if linked_score >= 80 else 'incorrect'
+                else:
+                    point_verdict = verdict
+                observations[point_id] = observation(question, point_verdict, linked_score, linked_confidence,
+                                                     str(grade.get('feedback') or ''), shared=shared)
             conn.execute("UPDATE student_assessment_questions SET student_answer=?,is_correct=?,answered_at=? WHERE assessment_id=? AND question_id=?", (answer.answer, is_correct, now, assessment_id, answer.question_id))
             answer_results.append({
                 "question_id": answer.question_id,
@@ -2889,62 +2992,64 @@ async def submit_question_assessment(assessment_id: str, body: AssessmentSubmit,
                 "verdict": verdict,
                 "confidence": confidence,
                 "feedback": str(grade.get("feedback") or "")[:800],
-                "likely_reason": str(grade.get("likely_reason") or grade.get("possible_reasoning") or "")[:800] if verdict != "correct" else "",
-                "misconception": str(grade.get("misconception") or grade.get("likely_misconception") or "")[:800] if verdict != "correct" else "",
-                "correction_guidance": str(grade.get("correction_guidance") or grade.get("guided_correction") or "")[:1000] if verdict != "correct" else "",
-                "guiding_question": str(grade.get("guiding_question") or "")[:500] if verdict != "correct" else "",
+                "likely_reason": str(grade.get("likely_reason") or grade.get("possible_reasoning") or "")[:800] if verdict == "incorrect" else "",
+                "misconception": str(grade.get("misconception") or grade.get("likely_misconception") or "")[:800] if verdict == "incorrect" else "",
+                "correction_guidance": str(grade.get("correction_guidance") or grade.get("guided_correction") or "")[:1000] if verdict == "incorrect" else "",
+                "guiding_question": str(grade.get("guiding_question") or "")[:500] if verdict == "incorrect" else "",
             })
+            focus = [p for p, obs in observations.items() if obs['verdict'] != 'correct']
+            outcome = verdict
+            if focus:
+                outcome = 'incorrect' if any(observations[p]['verdict'] == 'incorrect' for p in focus) else 'uncertain'
+            history.append({'id': answer.question_id, 'outcome': outcome, 'focus': focus or list(observations),
+                            'result': answer_results[-1], 'observations': observations, 'source': grading_source})
+        if adaptive_mode:
+            items, points = adaptive.pool(conn, student['id'], state['set_id'], material_id)
+            if any(h['id'] not in items for h in history):
+                raise HTTPException(409, '试卷内容已更新，请返回试卷中心')
+            if len(history) < state['limit']:
+                selected = adaptive.select_item(conn, items, points, history, assessment['learning_stage'])
+                if selected:
+                    return adaptive.issue(conn, assessment_id, material, items, state, selected)
+            grading_source = '、'.join(dict.fromkeys(h['source'] for h in history))
+        answer_results = [h['result'] for h in history]
+        for entry in history:
+            for point_id, obs in entry['observations'].items():
+                results.setdefault(point_id, []).append(obs)
+        point_results = []
         for point_id, scores in results.items():
-            material_id = material_by_point[point_id]
-            row = conn.execute("""SELECT sm.id,sm.mastery,m.subject FROM student_knowledge_mastery sm
-                JOIN learning_materials m ON m.id=sm.material_id
-                WHERE sm.student_id=? AND sm.material_id=? AND sm.knowledge_point_id=?""",
-                (student['id'], material_id, point_id)).fetchone()
-            if not row:
-                continue
-            reliable = [s for s in scores if not _needs_confirmation(s[3], s[4])]
-            pending = len(reliable) != len(scores)
-            weighted_total = sum(weight for _, weight, *_ in reliable)
-            weighted_correct = sum(score * weight for score, weight, *_ in reliable)
-            ratio = weighted_correct / (100 * weighted_total) if weighted_total else None
-            advanced = [(score, weight) for score, weight, *_ in reliable if weight >= 2]
-            advanced_ratio = sum(s * w for s, w in advanced) / (100 * max(1, sum(w for _, w in advanced)))
-            mastery = round(ratio * 100) if ratio is not None else row['mastery']
-            status = '待确认' if pending else _mastery_status(mastery)
-            correct = sum(s[3] == 'correct' for s in reliable)
-            conn.execute("""UPDATE student_knowledge_mastery SET mastery=?,attempts=attempts+?,
-                correct_attempts=correct_attempts+?,status=?,last_tested_at=?,updated_at=? WHERE id=?""",
-                (mastery, len(scores), correct, status, now, now, row['id']))
-            detail = {
-                'scores': [{'score': s, 'verdict': v, 'confidence': c, 'feedback': f} for s, _, _, v, c, f in scores],
-                'total': len(scores), 'weighted_ratio': round(ratio, 3) if ratio is not None else None,
-                'advanced_ratio': round(advanced_ratio, 3), 'assessment_id': assessment_id,
-                'grading_source': grading_source, 'status': status,
-            }
-            activity = 'initial_assessment' if assessment['type'] == 'initial' else 'paper_practice'
-            conn.execute("INSERT INTO student_learning_records VALUES (?,?,?,?,?,?,?,?,?)",
-                (new_id('learning_record'), student['id'], material_id, row['subject'] or '综合学习',
-                 activity, point_id, mastery, json.dumps(detail, ensure_ascii=False), now))
+            activity = 'paper_practice' if assessment['type'] == 'practice' else 'initial_assessment'
+            point = _record_point(conn, student['id'], material_id, point_id, scores, activity, now,
+                                  {'assessment_id': assessment_id, 'grading_source': grading_source})
+            point_results.append(point)
             conn.execute("""UPDATE student_knowledge_followups SET status='superseded'
                 WHERE student_id=? AND material_id=? AND knowledge_point_id=?
                 AND status IN ('pending','ready','failed') AND assessment_id<>?""",
                 (student['id'], material_id, point_id, assessment_id))
-            if pending or mastery < 60:
-                existing = conn.execute("SELECT id FROM student_knowledge_followups WHERE student_id=? AND assessment_id=? AND knowledge_point_id=? AND status IN ('pending','ready')", (student['id'], assessment_id, point_id)).fetchone()
-                if not existing:
-                    prerequisites = _prerequisite_points(material_id, point_id)
-                    conn.execute("INSERT INTO student_knowledge_followups (id,student_id,material_id,knowledge_point_id,assessment_id,status,result_json,created_at) VALUES (?,?,?,?,?,?,?,?)", (new_id('followup'), student['id'], material_id, point_id, assessment_id, 'pending', json.dumps({'reason': '系统正在区分当前知识点困难与前置知识缺口', 'mastery': mastery, 'prerequisite_candidates': [{'id': item['id'], 'name': item['name']} for item in prerequisites]}, ensure_ascii=False), now))
-        score = round(sum(item['score'] * _question_weight(by_id[item['question_id']]['difficulty']) for item in answer_results) / max(1, sum(_question_weight(by_id[answer.question_id]['difficulty']) for answer in body.answers)))
-        conn.execute("UPDATE student_assessments SET status='completed',score=?,answers_json=?,completed_at=? WHERE id=?", (score, json.dumps({'answers': answer_results, 'grading_source': grading_source, 'summary': grading_summary}, ensure_ascii=False), now, assessment_id))
-        material_id = str(json.loads(assessment['material_ids'])[0])
+            if point['status'] in ('未掌握', '待确认'):
+                reason = ('这次作答信息不足，换一道只考这个知识点的题再确认。' if point['status'] == '待确认'
+                          else '用新题检查同一步骤，再判断是否需要检查前置知识。')
+                conn.execute("""INSERT INTO student_knowledge_followups
+                    (id,student_id,material_id,knowledge_point_id,assessment_id,result_json,created_at)
+                    VALUES (?,?,?,?,?,?,?)""", (new_id('followup'), student['id'], material_id, point_id,
+                    assessment_id, json.dumps({'reason': reason, 'kind': 'practice'}, ensure_ascii=False), now))
+        weights = [_question_weight(by_id[h['id']]['difficulty']) for h in history]
+        score = round(sum(a['score'] * w for a, w in zip(answer_results, weights)) / sum(weights))
+        if adaptive_mode:
+            grading_summary = f'本轮作答 {len(history)} 道题，涉及 {len(results)} 个知识点。未测到的内容会分批安排补测。'
+        payload = {'answers': answer_results, 'grading_source': grading_source, 'summary': grading_summary,
+                   'point_results': point_results, 'uncertain_points': [p['id'] for p in point_results if p['status'] == '待确认']}
+        conn.execute("""UPDATE student_assessments SET status='completed',score=?,total=?,answers_json=?,completed_at=?
+            WHERE id=?""", (score, len(history), json.dumps(payload, ensure_ascii=False), now, assessment_id))
         _refresh_progress(conn, student['id'], material_id, now)
-    uncertain_points = [point_id for point_id, values in results.items()
-                        if any(_needs_confirmation(s[3], s[4]) for s in values)]
-    followups = db.query("SELECT id,knowledge_point_id,status,result_json FROM student_knowledge_followups WHERE assessment_id=? AND student_id=? ORDER BY created_at", (assessment_id, student['id']))
-    for followup in followups:
-        if followup['status'] == 'pending':
-            _spawn(_run_followup_generation(str(followup['id']), student['id'], str(json.loads(assessment['material_ids'])[0]), assessment_id, str(followup['knowledge_point_id'])))
-    return {'ok': True, 'score': score, 'answers': answer_results, 'grading_source': grading_source, 'summary': grading_summary, 'uncertain_points': uncertain_points, 'followup_count': len(followups), 'message': '测评已完成，系统正在为需要确认的知识点自动生成追踪题' if uncertain_points else '测评已完成，系统已生成你的学习计划'}
+    followups = db.query("""SELECT id,knowledge_point_id FROM student_knowledge_followups
+        WHERE assessment_id=? AND student_id=? AND status='pending' """, (assessment_id, student['id']))
+    for task in followups:
+        _spawn(_run_followup_generation(task['id'], student['id'], material_id, assessment_id, task['knowledge_point_id']))
+    if adaptive_mode:
+        payload['questions'] = [dict(_followup_question_view(q, material), order=i) for i, q in enumerate(questions)]
+    return {'ok': True, 'score': score, **payload, 'followup_count': len(followups),
+            'message': '测评完成，已安排追踪题。' if followups else '测评完成，学习计划已更新。'}
 
 
 @router.get("/student/assessments/{assessment_id}/report")
@@ -2957,13 +3062,16 @@ def student_assessment_report(assessment_id: str, session: TokenPayload = Depend
         payload = json.loads(assessment['answers_json'] or '{}')
     except (TypeError, json.JSONDecodeError):
         payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
     followups = db.query("SELECT f.id,f.status,f.result_json,kp.name knowledge_point_name FROM student_knowledge_followups f JOIN knowledge_points kp ON kp.id=f.knowledge_point_id WHERE f.assessment_id=? AND f.student_id=? ORDER BY f.created_at", (assessment_id, student['id']))
     for item in followups:
         try:
             item['result'] = json.loads(item.pop('result_json') or '{}')
         except (TypeError, json.JSONDecodeError):
             item['result'] = {}
-    return {"id": assessment['id'], "status": assessment['status'], "score": assessment['score'], "completed_at": assessment['completed_at'], "grading_source": payload.get('grading_source', '系统判卷'), "summary": payload.get('summary', ''), "answers": payload.get('answers', []), "followups": followups}
+    return {"id": assessment['id'], "status": assessment['status'], "score": assessment['score'], "completed_at": assessment['completed_at'], "grading_source": payload.get('grading_source', '系统判卷'), "summary": payload.get('summary', ''), "answers": payload.get('answers', []), "followups": followups,
+            "point_results": payload.get("point_results", []), "uncertain_points": payload.get("uncertain_points", [])}
 
 
 def _stored_options(raw: str) -> list:
@@ -3188,10 +3296,10 @@ async def submit_student_followup(followup_id: str, body: AssessmentSubmit, sess
     fallback_correct = _answer_correct(str(question['question_type']), question['answer'], answer.answer)
     grade = ai_grades.get(str(question['id']), {})
     verdict = str(grade.get('verdict') or ('correct' if fallback_correct else 'incorrect'))
-    confidence = float(grade.get('confidence', 1.0 if str(question['question_type']) in {'choice', '判断', '填空'} else 0.35))
+    confidence = float(grade.get('confidence', 1.0 if _question_type(question['question_type']) in {'choice', 'multiple_choice', '判断', '填空'} else 0.35))
     score = int(grade.get('score', 100 if fallback_correct else 0))
     feedback = str(grade.get('feedback') or '')
-    if not grade and str(question['question_type']) in {'简答', 'written', 'short_answer'}:
+    if not grade and (not answer.answer.strip() or _question_type(question['question_type']) in {'简答', 'written'}):
         verdict, confidence, score = 'uncertain', 0.35, 50
         feedback = '系统暂时无法可靠判断你的完整思路，建议结合解析再做一次。'
     if _needs_confirmation(verdict, confidence):
@@ -3209,56 +3317,51 @@ async def submit_student_followup(followup_id: str, body: AssessmentSubmit, sess
         'reference_answer': question['answer'],
         'question_id': str(question['id']), 'answer': answer.answer, 'score': score,
         'verdict': verdict, 'confidence': confidence, 'feedback': feedback,
-        'likely_reason': str(grade.get('likely_reason') or grade.get('possible_reasoning') or '')[:800] if verdict != 'correct' else '',
-        'misconception': str(grade.get('misconception') or grade.get('likely_misconception') or '')[:800] if verdict != 'correct' else '',
-        'correction_guidance': str(grade.get('correction_guidance') or grade.get('guided_correction') or '')[:1000] if verdict != 'correct' else '',
-        'guiding_question': str(grade.get('guiding_question') or '')[:500] if verdict != 'correct' else '',
+        'likely_reason': str(grade.get('likely_reason') or grade.get('possible_reasoning') or '')[:800] if verdict == 'incorrect' else '',
+        'misconception': str(grade.get('misconception') or grade.get('likely_misconception') or '')[:800] if verdict == 'incorrect' else '',
+        'correction_guidance': str(grade.get('correction_guidance') or grade.get('guided_correction') or '')[:1000] if verdict == 'incorrect' else '',
+        'guiding_question': str(grade.get('guiding_question') or '')[:500] if verdict == 'incorrect' else '',
         'grading_source': grading_source, 'summary': grading_summary,
     })
     next_prerequisite = None
     if verdict == 'uncertain':
         result_json['next_step'] = '请老师核对本题，或重新测评。'
-    elif verdict != 'correct':
-        candidates = _prerequisite_points(str(followup['material_id']), point_id)
-        if candidates:
-            next_prerequisite = candidates[0]
-            result_json['next_step'] = f"先检查前置知识：{next_prerequisite['name']}"
-        else:
-            result_json['next_step'] = '继续巩固当前知识点'
     created_id = None
     with db.transaction() as conn:
         if not conn.execute("SELECT 1 FROM student_knowledge_followups WHERE id=? AND status='ready'", (followup_id,)).fetchone():
             raise HTTPException(409, '本题已提交，请刷新学习计划')
-        mastery_row = conn.execute("""SELECT sm.id,sm.mastery,sm.status,m.subject
-            FROM student_knowledge_mastery sm JOIN learning_materials m ON m.id=sm.material_id
-            WHERE sm.student_id=? AND sm.material_id=? AND sm.knowledge_point_id=?""", (student['id'], followup['material_id'], point_id)).fetchone()
-        if mastery_row:
-            previous = int(mastery_row['mastery'])
-            if verdict == 'uncertain':
-                mastery, status = previous, '待确认'
-            else:
-                # A pending first attempt has no confirmed baseline to blend in.
-                mastery = score if mastery_row['status'] in ('待确认', '未测评') else round((previous + score * 2) / 3)
-                status = _mastery_status(mastery)
-                result_json['mastery_after'] = mastery
-                if mastery_row['status'] not in ('待确认', '未测评'):
-                    result_json['mastery_before'] = previous
-            conn.execute("""UPDATE student_knowledge_mastery SET mastery=?,attempts=attempts+1,
-                correct_attempts=correct_attempts+?,status=?,last_tested_at=?,updated_at=? WHERE id=?""",
-                (mastery, int(verdict == 'correct'), status, now, now, mastery_row['id']))
-            detail = {'score': score, 'verdict': verdict, 'confidence': confidence, 'status': status,
-                      'kind': result_json.get('kind', 'practice'),
-                      'assessment_id': followup['assessment_id'], 'followup_id': followup_id}
-            conn.execute("INSERT INTO student_learning_records VALUES (?,?,?,?,?,?,?,?,?)",
-                (new_id('learning_record'), student['id'], followup['material_id'], mastery_row['subject'] or '综合学习',
-                 'followup_assessment', point_id, mastery, json.dumps(detail, ensure_ascii=False), now))
-            _refresh_progress(conn, student['id'], followup['material_id'], now)
+        guided = conn.execute("""SELECT json_extract(result_json,'$.micro_lesson') IS NOT NULL
+            FROM student_knowledge_followups WHERE id=?""", (followup_id,)).fetchone()[0]
+        guided = bool(guided) or body.viewed_lesson
+        result_json['guided'] = guided
+        visited = [*result_json.get('visited_points', []), point_id]
+        if verdict == 'incorrect':
+            next_prerequisite = _next_prerequisite(conn, student['id'], followup['material_id'], point_id, visited)
+            result_json['next_step'] = (f"先检查前置知识：{next_prerequisite['name']}" if next_prerequisite
+                                        else '继续巩固当前知识点')
+        elif verdict == 'correct' and result_json.get('source_followup_id'):
+            result_json['next_step'] = '这道基础题答对了，接下来可以回到原知识点尝试新题。'
+        scores = [observation(question, verdict, score, confidence, feedback, guided=guided)]
+        detail = {'score': score, 'verdict': verdict, 'confidence': confidence,
+                  'kind': result_json.get('kind', 'practice'),
+                  'assessment_id': followup['assessment_id'], 'followup_id': followup_id}
+        point = _record_point(conn, student['id'], followup['material_id'], point_id, scores,
+                              'followup_assessment', now, detail)
+        if verdict != 'uncertain':
+            result_json.update(mastery_after=point['mastery'], mastery_status=point['status'],
+                               independent_correct=point['independent_correct'])
+            if point['before'] is not None:
+                result_json['mastery_before'] = point['before']
+        _refresh_progress(conn, student['id'], followup['material_id'], now)
         conn.execute("UPDATE student_knowledge_followups SET status='completed',result_json=json_patch(result_json,?),completed_at=? WHERE id=?", (json.dumps(result_json, ensure_ascii=False), now, followup_id))
         if next_prerequisite:
-            exists = conn.execute("SELECT id FROM student_knowledge_followups WHERE student_id=? AND assessment_id=? AND knowledge_point_id=? AND status IN ('pending','ready')", (student['id'], followup['assessment_id'], next_prerequisite['id'])).fetchone()
-            if not exists:
-                created_id = new_id('followup')
-                conn.execute("INSERT INTO student_knowledge_followups (id,student_id,material_id,knowledge_point_id,assessment_id,status,result_json,created_at) VALUES (?,?,?,?,?,?,?,?)", (created_id, student['id'], followup['material_id'], next_prerequisite['id'], followup['assessment_id'], 'pending', json.dumps({'reason': f"当前知识点验证未稳定，系统自动追查前置知识：{next_prerequisite['name']}", 'source_followup_id': followup_id}, ensure_ascii=False), now))
+            created_id = new_id('followup')
+            probe = {'reason': f"先用一道基础题检查：{next_prerequisite['name']}。",
+                     'kind': 'practice', 'source_followup_id': followup_id, 'visited_points': visited}
+            conn.execute("""INSERT INTO student_knowledge_followups
+                (id,student_id,material_id,knowledge_point_id,assessment_id,result_json,created_at)
+                VALUES (?,?,?,?,?,?,?)""", (created_id, student['id'], followup['material_id'],
+                next_prerequisite['id'], followup['assessment_id'], json.dumps(probe, ensure_ascii=False), now))
     if created_id:
         _spawn(_run_followup_generation(created_id, student['id'], followup['material_id'], followup['assessment_id'], next_prerequisite['id']))
     message = '追踪测评已完成，系统将先检查相关前置知识。' if next_prerequisite else '追踪测评已完成，系统已更新你的学习计划。'

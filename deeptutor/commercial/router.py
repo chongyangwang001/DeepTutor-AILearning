@@ -3074,11 +3074,15 @@ def student_assessment_report(assessment_id: str, session: TokenPayload = Depend
             "point_results": payload.get("point_results", []), "uncertain_points": payload.get("uncertain_points", [])}
 
 
-def _followup_question_view(question: dict[str, Any], material: dict[str, Any]) -> dict[str, Any]:
+def _stored_options(raw: str) -> list:
     try:
-        options = json.loads(question.get('options_json') or '[]')
+        options = json.loads(raw)
     except (TypeError, json.JSONDecodeError):
-        options = []
+        return []
+    return options if isinstance(options, list) else []
+
+
+def _followup_question_view(question: dict[str, Any], material: dict[str, Any]) -> dict[str, Any]:
     return {
         'question_id': str(question['id']),
         'knowledge_point_id': str(question['knowledge_point_id']),
@@ -3088,8 +3092,50 @@ def _followup_question_view(question: dict[str, Any], material: dict[str, Any]) 
         'type': question.get('question_type') or '简答',
         'difficulty': question.get('difficulty') or '提高',
         'stem': question.get('stem') or '',
-        'options': options if isinstance(options, list) else [],
+        'options': _stored_options(question.get('options_json') or '[]'),
     }
+
+
+@router.get('/student/mistakes')
+def student_mistakes(session: TokenPayload = Depends(require_student_auth)):
+    student_id = _student_learning_context(session)['student']['id']
+    # Rank only confirmed mistakes, but use all reliable attempts to detect later corrections.
+    rows = db.query("""
+        WITH attempts AS (
+            SELECT aq.question_id, aq.student_answer AS answer, aq.is_correct AS correct,
+                   a.completed_at, 'assessment' AS source
+            FROM student_assessments a JOIN student_assessment_questions aq ON aq.assessment_id=a.id
+            WHERE a.student_id=? AND a.status='completed' AND aq.is_correct IS NOT NULL
+            UNION ALL
+            SELECT json_extract(result_json,'$.question_id'), json_extract(result_json,'$.answer'),
+                   json_extract(result_json,'$.verdict')='correct', completed_at, 'followup'
+            FROM student_knowledge_followups WHERE student_id=? AND status='completed'
+              AND json_valid(result_json) AND json_extract(result_json,'$.verdict') IN ('correct','incorrect')
+        ), mistakes AS (
+            SELECT *, count(*) OVER (PARTITION BY question_id) AS mistakes,
+                   row_number() OVER (PARTITION BY question_id ORDER BY completed_at DESC) AS rank
+            FROM attempts WHERE correct=0
+        ), active AS (
+            SELECT aq.question_id FROM student_assessments a JOIN student_assessment_questions aq ON aq.assessment_id=a.id
+            WHERE a.student_id=? AND a.status='in_progress'
+            UNION
+            SELECT json_extract(question_ids_json,'$[0]') FROM student_knowledge_followups
+            WHERE student_id=? AND status='ready' AND json_valid(question_ids_json)
+        )
+        SELECT w.question_id,w.answer,w.completed_at,w.source,w.mistakes,
+               EXISTS(SELECT 1 FROM attempts t WHERE t.question_id=w.question_id AND t.correct=1
+                      AND t.completed_at>w.completed_at) AS resolved,
+               q.stem,q.options_json,q.question_type,q.answer AS reference_answer,q.explanation,
+               kp.name AS point,m.subject,m.name AS material
+        FROM mistakes w JOIN material_questions q ON q.id=w.question_id
+        JOIN learning_materials m ON m.id=q.material_id JOIN knowledge_points kp ON kp.id=q.knowledge_point_id
+        WHERE w.rank=1 AND NOT EXISTS(SELECT 1 FROM active WHERE active.question_id=w.question_id)
+        ORDER BY w.completed_at DESC,w.question_id
+    """, (student_id,) * 4)
+    for row in rows:
+        row['resolved'] = bool(row['resolved'])
+        row['options'] = _stored_options(row.pop('options_json'))
+    return rows
 
 
 @router.get("/student/followups")

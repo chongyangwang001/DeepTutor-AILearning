@@ -77,6 +77,7 @@ export default function StudentHomePage() {
     : null;
   const subjectFocus = Array.from(new Set(visibleUnits.flatMap(unit => Array.isArray(unit.plan?.focus_points) ? unit.plan.focus_points : []))).slice(0, 4);
   const records:any[] = (overview?.records || []).slice(0, 5);
+  const latest = overview?.latest_assessment;
 
   return <main className="h-dvh overflow-y-auto bg-slate-50 text-slate-900">
     {notice && <div className="fixed right-3 top-3 z-50 flex items-center gap-2 rounded-xl bg-white p-3 text-sm shadow-lg"><span>{notice}</span><button onClick={() => setNotice("")} aria-label="关闭提示"><X size={15}/></button></div>}
@@ -114,6 +115,16 @@ export default function StudentHomePage() {
         </div>
         <Link href="/student/preview" className="mt-3 flex items-center justify-center gap-2 rounded-2xl bg-white py-3 text-sm text-slate-600 ring-1 ring-slate-200 hover:bg-slate-100"><Rocket size={16}/>学得快？去提前学新知识</Link>
       </section>
+
+      {latest && <section className="flex flex-col gap-4 rounded-3xl bg-white p-5 shadow-sm ring-1 ring-slate-200 sm:flex-row sm:items-center sm:justify-between">
+        <div className="min-w-0">
+          <h2 className="text-lg font-bold">最近一次测评</h2>
+          <p className="mt-1 break-words text-sm text-slate-600">{latest.paper_name} · <time dateTime={latest.completed_at}>{dateText(latest.completed_at)}</time> 完成</p>
+        </div>
+        <Link href={"/student/diagnosis?report=" + encodeURIComponent(latest.id)} className="inline-flex min-h-11 shrink-0 items-center justify-center gap-2 rounded-xl bg-indigo-600 px-5 text-sm font-semibold text-white hover:bg-indigo-700">
+          查看测评报告<ArrowRight size={16}/>
+        </Link>
+      </section>}
 
       {units.length > 0 && <section>
         <div className="flex flex-wrap items-end justify-between gap-3"><div><h2 className="text-lg font-bold">各学科学习情况</h2><p className="mt-1 text-sm text-slate-500">选择学科，查看当前年级的知识掌握情况。</p></div><Link href="/student/materials" className="text-sm text-indigo-600 hover:underline">设置学科教材</Link></div>

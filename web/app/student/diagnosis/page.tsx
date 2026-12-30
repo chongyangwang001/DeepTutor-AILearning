@@ -22,6 +22,7 @@ import MarkdownRenderer from '@/components/common/MarkdownRenderer'
 import {
   startInitialStudentAssessment,
   startStudentPaper,
+  studentAssessmentReport,
   submitStudentAssessment,
   uploadStudentAssessmentAttachment,
 } from '@/lib/commercial-api'
@@ -165,6 +166,7 @@ export default function DiagnosisPage() {
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
   const [done, setDone] = useState(false)
+  const [readingReport, setReadingReport] = useState(false)
   const [result, setResult] = useState<any>()
   const [message, setMessage] = useState('')
   const [uploading, setUploading] = useState('')
@@ -176,12 +178,22 @@ export default function DiagnosisPage() {
 
   useEffect(() => {
     let active = true
-    const paper = new URLSearchParams(window.location.search).get('paper')
-    const mode = new URLSearchParams(window.location.search).get('mode')
-    const request = paper ? startStudentPaper(paper, mode === 'adaptive') : startInitialStudentAssessment()
+    const params = new URLSearchParams(window.location.search)
+    const report = params.get('report')
+    const paper = params.get('paper')
+    setReadingReport(report !== null)
+    const request = report !== null ? studentAssessmentReport(report)
+      : paper ? startStudentPaper(paper, params.get('mode') === 'adaptive') : startInitialStudentAssessment()
     request
       .then(value => {
         if (!active) return
+        if (report !== null) {
+          if (value.status !== 'completed') throw new Error('测评尚未完成，暂时没有报告')
+          setQuestions(value.questions || [])
+          setResult(value)
+          setDone(true)
+          return
+        }
         setAssessmentId(value.id)
         if (value.type === 'adaptive') {
           setAdaptive(value)
@@ -358,7 +370,9 @@ export default function DiagnosisPage() {
       setResult(value)
       setMessage(value.message || '测评已完成')
       setDone(true)
+      document.querySelector('main')?.scrollTo({ top: 0 })
       try {
+        window.history.replaceState(null, '', '?report=' + encodeURIComponent(assessmentId))
         localStorage.removeItem(`student-paper:${assessmentId}`)
       } catch {
         /* no-op */
@@ -374,9 +388,16 @@ export default function DiagnosisPage() {
     return (
       <main className="flex min-h-dvh items-center justify-center gap-3 bg-[var(--background)] text-[var(--foreground)]">
         <LoaderCircle className="animate-spin text-[var(--primary)]" size={22} />
-        <span className="text-sm text-[var(--muted-foreground)]">正在准备你的专属测评试卷...</span>
+        <span className="text-sm text-[var(--muted-foreground)]">正在加载测评内容…</span>
       </main>
     )
+
+  if (readingReport && !done) return (
+    <main className="flex min-h-dvh flex-col items-center justify-center gap-4 p-6">
+      <p role="alert">{message || '暂时无法读取测评报告'}</p>
+      <Link href="/student" className="text-[var(--primary)]">返回学习空间</Link>
+    </main>
+  )
 
   const printStyles = `
     .print-paper { display: none; }
@@ -404,11 +425,11 @@ export default function DiagnosisPage() {
       <div className="diagnosis-print-root mx-auto max-w-5xl px-4 py-5 sm:px-8 sm:py-8">
         <div className="print-hide flex flex-wrap items-center justify-between gap-3">
           <Link
-            href="/student/papers"
+            href={done ? '/student' : '/student/papers'}
             className="inline-flex items-center gap-2 text-sm text-[var(--muted-foreground)] hover:text-[var(--foreground)]"
           >
             <ArrowLeft size={16} />
-            返回试卷中心
+            {done ? '返回学习空间' : '返回试卷中心'}
           </Link>
           {!adaptive && !done && questions.length > 0 && (
             <button
@@ -426,10 +447,12 @@ export default function DiagnosisPage() {
             <div className="text-center">
               <CheckCircle2 className="mx-auto text-emerald-600" size={48} />
               <p className="mt-5 text-xs font-semibold tracking-[0.16em] text-[var(--primary)]">
-                测评报告已生成
+                测评报告
               </p>
-              <h1 className="mt-2 text-2xl font-semibold">这次试卷完成了</h1>
-              <p className="mt-3 text-sm leading-6 text-[var(--muted-foreground)]">{message}</p>
+              <h1 className="mt-2 text-2xl font-semibold">{result?.paper_name || paperName || '本次测评结果'}</h1>
+              <p className="mt-3 text-sm leading-6 text-[var(--muted-foreground)]">
+                {result?.completed_at ? new Date(result.completed_at).toLocaleString('zh-CN') + ' 完成' : message}
+              </p>
             </div>
             <div className="mt-6 grid gap-3 text-left sm:grid-cols-3">
               <div className="rounded-2xl bg-[var(--muted)] p-4">

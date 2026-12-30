@@ -39,6 +39,30 @@ def test_unknown_stage_can_start_and_resume(student):
 
 
 @pytest.mark.asyncio
+async def test_latest_report_survives_retake(student, monkeypatch):
+    monkeypatch.setattr(router, '_ai_grade_assessment', AsyncMock(return_value=({}, 'test', '复习加法')))
+    first = router.start_initial_assessment(student)['id']
+    assert router.student_learning_overview(student)['latest_assessment'] is None
+    result = await router.submit_question_assessment(first, submission('q', '3'), student)
+    second = router.start_student_paper('paper', student)['id']
+    with pytest.raises(router.HTTPException) as unfinished:
+        router.student_assessment_report(second, student)
+    assert unfinished.value.status_code == 409
+    latest = router.student_learning_overview(student)['latest_assessment']
+    assert latest['id'] == first and latest['paper_name'] == 'test'
+    report = router.student_assessment_report(first, student)
+    assert latest['completed_at'] == report['completed_at'] != ''
+    assert report['answers'] == result['answers'] and report['summary'] == '复习加法'
+    assert report['questions'][0]['stem'] == '1+1'
+    assert 'answer' not in report['questions'][0]
+    with pytest.raises(router.HTTPException) as error:
+        router.student_assessment_report(first, SimpleNamespace(user_id='other'))
+    assert error.value.status_code == 404
+    await router.submit_question_assessment(second, submission('q'), student)
+    assert router.student_learning_overview(student)['latest_assessment']['id'] == second
+
+
+@pytest.mark.asyncio
 async def test_mistakes_combine_attempts_and_hide_active_paper(student, monkeypatch):
     grader = AsyncMock(return_value=({}, 'test', ''))
     monkeypatch.setattr(router, '_ai_grade_assessment', grader)
@@ -55,6 +79,7 @@ async def test_mistakes_combine_attempts_and_hide_active_paper(student, monkeypa
     assert router.student_mistakes(student) == []
     task, = router.student_followups(student)
     await router.submit_student_followup(task['id'], wrong, student)
+    assert router.student_assessment_report(paper['id'], student)['followup_count'] == 0
     item, = router.student_mistakes(student)
     assert item['mistakes'] == 2 and item['source'] == 'followup'
     retake = router.start_student_paper('paper', student)
@@ -336,6 +361,8 @@ async def test_adaptive_branch_resume_and_finish(student, monkeypatch, answer, e
     third = await router.submit_question_assessment(first['id'], submission(expected), student)
     report = await router.submit_question_assessment(first['id'], submission(third['questions'][0]['question_id']), student)
     assert len(report['questions']) == len(report['answers']) == 3
+    assert router.student_learning_overview(student)['latest_assessment']['id'] == first['id']
+    assert len(router.student_assessment_report(first['id'], student)['questions']) == 3
     assert {q['question_id'] for q in report['questions']} == {'q', 'hard', 'base'}
     assert router.student_assessment_report(first['id'], student)['point_results'] == report['point_results']
     point = next(p for p in report['point_results'] if p['id'] == 'a')

@@ -2606,11 +2606,18 @@ def student_learning_overview(session: TokenPayload = Depends(require_student_au
         except json.JSONDecodeError:
             detail = {}
         record['pending'] = isinstance(detail, dict) and detail.get('status') == '待确认'
+    latest_assessment = db.one("""SELECT a.id, a.completed_at, qs.name paper_name
+        FROM student_assessments a
+        JOIN student_assessment_questions aq ON aq.assessment_id=a.id
+        JOIN material_questions q ON q.id=aq.question_id
+        JOIN material_question_sets qs ON qs.id=q.set_id
+        WHERE a.student_id=? AND a.status='completed' AND a.type IN ('initial','practice','adaptive')
+        ORDER BY a.completed_at DESC, a.rowid DESC LIMIT 1""", (student['id'],))
     with closing(db.connect()) as conn:
         plan = daily_plan(conn, student['id'], utcnow())
     return {'student_id': student['id'], 'grade': student['grade'], 'first_assessment_required': bool(pending_material_ids),
             'pending_material_ids': pending_material_ids, 'units': units, 'records': records,
-            'followups': followups, 'daily_plan': plan}
+            'followups': followups, 'daily_plan': plan, 'latest_assessment': latest_assessment}
 
 
 @router.get('/student/daily-plan')
@@ -3058,6 +3065,12 @@ def student_assessment_report(assessment_id: str, session: TokenPayload = Depend
     assessment = db.one("SELECT id,score,answers_json,status,completed_at FROM student_assessments WHERE id=? AND student_id=?", (assessment_id, student['id'] if student else ''))
     if not assessment:
         raise HTTPException(404, "测评报告不存在")
+    if assessment['status'] != 'completed':
+        raise HTTPException(409, '测评尚未完成，暂时没有报告')
+    questions = db.query("""SELECT q.id question_id, q.question_type type, q.stem, qs.name paper_name
+        FROM student_assessment_questions aq JOIN material_questions q ON q.id=aq.question_id
+        JOIN material_question_sets qs ON qs.id=q.set_id
+        WHERE aq.assessment_id=? ORDER BY aq.rowid""", (assessment_id,))
     try:
         payload = json.loads(assessment['answers_json'] or '{}')
     except (TypeError, json.JSONDecodeError):
@@ -3071,6 +3084,8 @@ def student_assessment_report(assessment_id: str, session: TokenPayload = Depend
         except (TypeError, json.JSONDecodeError):
             item['result'] = {}
     return {"id": assessment['id'], "status": assessment['status'], "score": assessment['score'], "completed_at": assessment['completed_at'], "grading_source": payload.get('grading_source', '系统判卷'), "summary": payload.get('summary', ''), "answers": payload.get('answers', []), "followups": followups,
+            "questions": questions, "paper_name": questions[0]['paper_name'] if questions else '',
+            "followup_count": sum(item['status'] in ('pending', 'ready', 'failed') for item in followups),
             "point_results": payload.get("point_results", []), "uncertain_points": payload.get("uncertain_points", [])}
 
 

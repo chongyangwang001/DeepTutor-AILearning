@@ -179,6 +179,10 @@ export async function startInitialStudentAssessment() {
   return parse(await fetch(apiUrl('/api/v1/commercial/student/assessments/initial/start'), { method: 'POST', credentials: 'include' }))
 }
 
+export async function studentAssessmentReport(id: string) {
+  return parse(await apiFetch(apiUrl(`/api/v1/commercial/student/assessments/${encodeURIComponent(id)}/report`)))
+}
+
 export async function submitStudentAssessment(id: string, answers: Array<{ question_id: string; answer: string }>) {
   return parse(await fetch(apiUrl(`/api/v1/commercial/student/assessments/${encodeURIComponent(id)}/submit`), { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ answers }) }))
 }
